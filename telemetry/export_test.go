@@ -13,7 +13,6 @@ import (
 	"github.com/kubescape/go-logger/otelsetup"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	logs "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -148,11 +147,11 @@ func TestLocalOTLPVolume(t *testing.T) {
 				unset(t, "OTEL_EXPORTER_OTLP_"+signal+"_COMPRESSION")
 			}
 			defaults()
-			oldM, oldT, oldL := otel.GetMeterProvider(), otel.GetTracerProvider(), global.GetLoggerProvider()
-			defer func() { otel.SetMeterProvider(oldM); otel.SetTracerProvider(oldT); global.SetLoggerProvider(oldL) }()
+			oldM, oldT, oldL := otel.GetMeterProvider(), otel.GetTracerProvider(), otel.GetLoggerProvider()
+			defer func() { otel.SetMeterProvider(oldM); otel.SetTracerProvider(oldT); otel.SetLoggerProvider(oldL) }()
 			stop, err := initProviders(context.Background(), otelsetup.ProviderConfig{ServiceName: "synchronizer-client", ServiceVersion: "test", AccessKey: "test-key", AccountID: "test-account"})
 			require.NoError(t, err)
-			global.SetLoggerProvider(newFilteredProvider(global.GetLoggerProvider()))
+			otel.SetLoggerProvider(newFilteredProvider(otel.GetLoggerProvider()))
 			i := New()
 			ctx, finish := i.Control(context.Background(), "connect")
 			carrier := propagation.MapCarrier{}
@@ -196,12 +195,12 @@ func TestBackendOutageDoesNotBlockProcessing(t *testing.T) {
 	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
 	t.Setenv("KS_LOGGER_LEVEL", "debug")
 	defaults()
-	oldM, oldT, oldL := otel.GetMeterProvider(), otel.GetTracerProvider(), global.GetLoggerProvider()
-	defer func() { otel.SetMeterProvider(oldM); otel.SetTracerProvider(oldT); global.SetLoggerProvider(oldL) }()
+	oldM, oldT, oldL := otel.GetMeterProvider(), otel.GetTracerProvider(), otel.GetLoggerProvider()
+	defer func() { otel.SetMeterProvider(oldM); otel.SetTracerProvider(oldT); otel.SetLoggerProvider(oldL) }()
 	stop, err := initProviders(context.Background(), otelsetup.ProviderConfig{ServiceName: "synchronizer-client"})
 	require.NoError(t, err)
 	require.Equal(t, "debug", os.Getenv("KS_LOGGER_LEVEL"))
-	global.SetLoggerProvider(newFilteredProvider(global.GetLoggerProvider()))
+	otel.SetLoggerProvider(newFilteredProvider(otel.GetLoggerProvider()))
 	i := New()
 	start := time.Now()
 	for n := 0; n < 10000; n++ {

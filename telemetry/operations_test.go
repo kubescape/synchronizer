@@ -11,7 +11,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -75,15 +74,15 @@ func TestOperationsBoundedAndSlowGated(t *testing.T) {
 	mp := metric.NewMeterProvider(metric.WithReader(reader))
 	spans := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans))
-	oldM, oldT, oldL := otel.GetMeterProvider(), otel.GetTracerProvider(), global.GetLoggerProvider()
+	oldM, oldT, oldL := otel.GetMeterProvider(), otel.GetTracerProvider(), otel.GetLoggerProvider()
 	otel.SetMeterProvider(mp)
 	otel.SetTracerProvider(tp)
 	sink := &capturedLogs{}
-	global.SetLoggerProvider(newFilteredProvider(sink))
+	otel.SetLoggerProvider(newFilteredProvider(sink))
 	defer func() {
 		otel.SetMeterProvider(oldM)
 		otel.SetTracerProvider(oldT)
-		global.SetLoggerProvider(oldL)
+		otel.SetLoggerProvider(oldL)
 		_ = mp.Shutdown(ctx)
 		_ = tp.Shutdown(ctx)
 	}()
