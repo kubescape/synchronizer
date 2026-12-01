@@ -9,7 +9,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -45,7 +44,7 @@ type Instruments struct {
 
 func New() *Instruments {
 	m := otel.Meter(scope)
-	i := &Instruments{tracer: otel.Tracer(scope), logs: global.GetLoggerProvider().Logger(scope), now: time.Now, stallAfter: 30 * time.Second}
+	i := &Instruments{tracer: otel.Tracer(scope), logs: otel.GetLoggerProvider().Logger(scope), now: time.Now, stallAfter: 30 * time.Second}
 	_, _ = m.Int64ObservableCounter("synchronizer.telemetry.errors", metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error { o.Observe(exportErrors.Load()); return nil }))
 	_, _ = m.Int64ObservableCounter("synchronizer.logs.suppressed", metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error { o.Observe(suppressedLogs.Load()); return nil }))
 	i.connections, _ = m.Int64UpDownCounter("synchronizer.connections.active")

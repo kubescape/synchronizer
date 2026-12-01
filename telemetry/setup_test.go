@@ -16,7 +16,6 @@ import (
 	"github.com/kubescape/go-logger/otelsetup"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
@@ -77,7 +76,7 @@ func TestInitInFreshProcess(t *testing.T) {
 			apiURL = srv.URL
 		}
 		stop := Init(context.Background(), otelsetup.ProviderConfig{ServiceName: "synchronizer-client"}, apiURL)
-		filtered, ok := global.GetLoggerProvider().(*filteredProvider)
+		filtered, ok := otel.GetLoggerProvider().(*filteredProvider)
 		require.True(t, ok)
 		_, logNoop := filtered.delegate.(lognoop.LoggerProvider)
 		_, metricNoop := otel.GetMeterProvider().(metricnoop.MeterProvider)

@@ -13,7 +13,6 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/otelsetup"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/log/global"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
@@ -53,7 +52,7 @@ func Init(ctx context.Context, cfg otelsetup.ProviderConfig, apiURL string) func
 		// Shared setup leaves unconfigured signals untouched. Install concrete
 		// no-ops first: wrapping the API's delegating default logger provider would
 		// otherwise cause it to delegate recursively back into our facade.
-		global.SetLoggerProvider(lognoop.NewLoggerProvider())
+		otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 		otel.SetMeterProvider(metricnoop.NewMeterProvider())
 		otel.SetTracerProvider(tracenoop.NewTracerProvider())
 		stop, err = initProviders(ctx, cfg)
@@ -61,10 +60,10 @@ func Init(ctx context.Context, cfg otelsetup.ProviderConfig, apiURL string) func
 			fmt.Fprintln(os.Stderr, "operational telemetry initialization failed; continuing")
 			otel.SetTracerProvider(tracenoop.NewTracerProvider())
 			otel.SetMeterProvider(metricnoop.NewMeterProvider())
-			global.SetLoggerProvider(lognoop.NewLoggerProvider())
+			otel.SetLoggerProvider(lognoop.NewLoggerProvider())
 		}
 		// Gate before records reach either batch processor or shared ring buffer.
-		global.SetLoggerProvider(newFilteredProvider(global.GetLoggerProvider()))
+		otel.SetLoggerProvider(newFilteredProvider(otel.GetLoggerProvider()))
 		logger.InitLogger("") // preserve KS_LOGGER_NAME/LEVEL and existing stdout format
 	})
 	return func() {
