@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -66,23 +67,46 @@ type resourceVersionGetter interface {
 }
 
 type Client struct {
-	namespaceFilters    *namespaceFilters
-	dynamicClient       dynamic.Interface
-	storageClient       spdxv1beta1.SpdxV1beta1Interface
-	account             string
-	cluster             string
-	excludeNamespaces   []string
-	includeNamespaces   []string
-	operatorNamespace   string // the namespace where the kubescape operator is running
-	kind                *domain.Kind
-	callbacks           domain.Callbacks
-	res                 schema.GroupVersionResource
+	namespaceFilters  *namespaceFilters
+	dynamicClient     dynamic.Interface
+	storageClient     spdxv1beta1.SpdxV1beta1Interface
+	account           string
+	cluster           string
+	excludeNamespaces []string
+	includeNamespaces []string
+	operatorNamespace string // the namespace where the kubescape operator is running
+	kind              *domain.Kind
+	callbacks         domain.Callbacks
+	res               schema.GroupVersionResource
+	// ShadowObjects is read and written by the watch goroutine (processEvents) and by the
+	// message worker (DeleteObject, patchObject, reconciliation) at the same time; every
+	// access goes through shadowMu.
 	ShadowObjects       map[string][]byte
+	shadowMu            sync.Mutex
 	Strategy            domain.Strategy
 	batchProcessingFunc map[domain.BatchType]BatchProcessingFunc
 }
 
 var errWatchClosed = errors.New("watch channel closed")
+
+func (c *Client) shadowObject(key string) ([]byte, bool) {
+	c.shadowMu.Lock()
+	defer c.shadowMu.Unlock()
+	object, ok := c.ShadowObjects[key]
+	return object, ok
+}
+
+func (c *Client) storeShadowObject(key string, object []byte) {
+	c.shadowMu.Lock()
+	defer c.shadowMu.Unlock()
+	c.ShadowObjects[key] = object
+}
+
+func (c *Client) deleteShadowObject(key string) {
+	c.shadowMu.Lock()
+	defer c.shadowMu.Unlock()
+	delete(c.ShadowObjects, key)
+}
 
 func NewClient(dynamicClient dynamic.Interface, storageClient spdxv1beta1.SpdxV1beta1Interface, cfg config.InCluster, r config.Resource) *Client {
 	res := schema.GroupVersionResource{Group: r.Group, Version: r.Version, Resource: r.Resource}
@@ -191,7 +215,7 @@ func (c *Client) processEvents(ctx context.Context, events <-chan watch.Event) e
 			}
 			if c.Strategy == domain.PatchStrategy {
 				// remove from known resources
-				delete(c.ShadowObjects, id.String())
+				c.deleteShadowObject(id.String())
 			}
 		case event.Type == watch.Modified:
 			logger.L().Debug("modified resource", helpers.String("id", id.String()))
@@ -331,9 +355,9 @@ func (c *Client) callPutOrPatch(ctx context.Context, id domain.KindName, checksu
 	if c.Strategy == domain.PatchStrategy {
 		if len(baseObject) > 0 {
 			// update reference object
-			c.ShadowObjects[id.String()] = baseObject
+			c.storeShadowObject(id.String(), baseObject)
 		}
-		if oldObject, ok := c.ShadowObjects[id.String()]; ok {
+		if oldObject, ok := c.shadowObject(id.String()); ok {
 			// calculate patch
 			patch, err := jsonpatch.CreateMergePatch(oldObject, newObject)
 			if err != nil {
@@ -370,7 +394,7 @@ func (c *Client) callPutOrPatch(ctx context.Context, id domain.KindName, checksu
 			}
 		}
 		// add/update known resources
-		c.ShadowObjects[id.String()] = newObject
+		c.storeShadowObject(id.String(), newObject)
 	} else {
 		err := c.sendPutObject(ctx, id, checksum, newObject)
 		if err != nil {
@@ -403,7 +427,7 @@ func (c *Client) DeleteObject(_ context.Context, id domain.KindName) error {
 	}
 	if c.Strategy == domain.PatchStrategy {
 		// remove from known resources
-		delete(c.ShadowObjects, id.String())
+		c.deleteShadowObject(id.String())
 	}
 	// for delete it's probably fine to only use the dynamic client
 	return c.dynamicClient.Resource(c.res).Namespace(id.Namespace).Delete(context.Background(), id.Name, metav1.DeleteOptions{})
@@ -476,7 +500,7 @@ func (c *Client) patchObject(ctx context.Context, id domain.KindName, checksum s
 		return object, fmt.Errorf("checksum mismatch: %s != %s", newChecksum, checksum)
 	}
 	// update known resources
-	c.ShadowObjects[id.String()] = modified
+	c.storeShadowObject(id.String(), modified)
 	// save object
 	return object, c.PutObject(ctx, id, checksum, modified)
 }
@@ -817,7 +841,7 @@ func reconcileBatchProcessingFunc(ctx context.Context, c *Client, items domain.B
 			helpers.String("name", item.GetName()),
 			helpers.String("namespace", item.GetNamespace()))
 		// remove cached object
-		delete(c.ShadowObjects, id.String())
+		c.deleteShadowObject(id.String())
 		// send verify message
 		err = multierr.Append(err, c.sendVerifyObject(ctx, id, checksum))
 	}
