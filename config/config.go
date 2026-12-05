@@ -197,8 +197,29 @@ func LoadConfig(path string) (Config, error) {
 	}
 
 	var config Config
-	err = v.Unmarshal(&config)
-	return config, err
+	if err := v.Unmarshal(&config); err != nil {
+		return config, err
+	}
+	config.InCluster.ExcludeNamespaces = CleanNamespaceList(config.InCluster.ExcludeNamespaces)
+	config.InCluster.IncludeNamespaces = CleanNamespaceList(config.InCluster.IncludeNamespaces)
+	return config, nil
+}
+
+// CleanNamespaceList returns list with every entry trimmed and the empty ones
+// dropped. viper splits a comma-separated string without trimming, so
+// "kube-system, payments" would otherwise be ["kube-system", " payments"], and
+// " payments" never matches a namespace.
+func CleanNamespaceList(list []string) []string {
+	if list == nil {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func LoadClusterConfig() (armometadata.ClusterConfig, error) {
