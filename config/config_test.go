@@ -208,6 +208,23 @@ func TestLoadConfig_KafkaRequireTopicsExist(t *testing.T) {
 	assert.True(t, config.Backend.MessageQueue.KafkaConfig.RequireTopicsExist)
 }
 
+// The chart renders the namespace lists as comma-separated strings, which viper
+// splits without trimming.
+func TestLoadConfig_NamespaceListsTrimmed(t *testing.T) {
+	dir := t.TempDir()
+	data, err := json.Marshal(map[string]any{"inCluster": map[string]any{
+		"excludeNamespaces": "kube-system, payments,",
+		"includeNamespaces": []string{" team-a ", ""},
+	}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), data, 0600))
+	t.Setenv("CONFIG", dir)
+	cfg, err := LoadConfig(dir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"kube-system", "payments"}, cfg.InCluster.ExcludeNamespaces)
+	assert.Equal(t, []string{"team-a"}, cfg.InCluster.IncludeNamespaces)
+}
+
 func TestLoadConfig_NamespaceFilter(t *testing.T) {
 	for _, name := range []string{"", "namespace-filters"} {
 		t.Run(name, func(t *testing.T) {

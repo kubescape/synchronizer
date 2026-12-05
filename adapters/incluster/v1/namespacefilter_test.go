@@ -32,6 +32,9 @@ func TestNamespaceFiltersDocuments(t *testing.T) {
 		{"exclude regex", `{"includeNamespaces":[],"excludeNamespaces":[],"excludeNamespacesRegex":"^pay"}`, true},
 		{"blank regex ignored", `{"includeNamespaces":[],"excludeNamespaces":[],"includeNamespacesRegex":["  "]}`, false},
 		{"regex trimmed", `{"includeNamespaces":[],"excludeNamespaces":[],"excludeNamespacesRegex":[" ^pay "]}`, true},
+		{"exclude names trimmed", `{"includeNamespaces":[],"excludeNamespaces":"kube-system, payments"}`, true},
+		{"exclude array names trimmed", `{"includeNamespaces":[],"excludeNamespaces":[" payments "]}`, true},
+		{"include names trimmed", `{"includeNamespaces":"team-a, payments,","excludeNamespaces":[]}`, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := &namespaceFilters{}
