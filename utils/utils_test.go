@@ -416,6 +416,85 @@ func TestMaskEnvironmentVariables(t *testing.T) {
 	}
 }
 
+func TestMaskEnvironmentVariablesAllowlist(t *testing.T) {
+	const allowed = "ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER"
+	fromSecret := map[string]any{"secretKeyRef": map[string]any{"name": "mysecret", "key": "password"}}
+
+	tests := []struct {
+		name string
+		env  map[string]any
+		want map[string]any
+	}{
+		{
+			name: "allowlisted name keeps true",
+			env:  map[string]any{"name": allowed, "value": "true"},
+			want: map[string]any{"name": allowed, "value": "true"},
+		},
+		{
+			name: "allowlisted name keeps false",
+			env:  map[string]any{"name": allowed, "value": "false"},
+			want: map[string]any{"name": allowed, "value": "false"},
+		},
+		{
+			name: "lower case lookalike is masked",
+			env:  map[string]any{"name": "actions_runner_require_job_container", "value": "true"},
+			want: map[string]any{"name": "actions_runner_require_job_container", "value": maskedValue},
+		},
+		{
+			name: "prefix lookalike is masked",
+			env:  map[string]any{"name": "X_" + allowed, "value": "true"},
+			want: map[string]any{"name": "X_" + allowed, "value": maskedValue},
+		},
+		{
+			name: "suffix lookalike is masked",
+			env:  map[string]any{"name": allowed + "_X", "value": "true"},
+			want: map[string]any{"name": allowed + "_X", "value": maskedValue},
+		},
+		{
+			name: "name with extra spaces is masked",
+			env:  map[string]any{"name": " " + allowed + " ", "value": "true"},
+			want: map[string]any{"name": " " + allowed + " ", "value": maskedValue},
+		},
+		{
+			name: "other name is masked",
+			env:  map[string]any{"name": "SECRET_KEY", "value": "supersecretvalue"},
+			want: map[string]any{"name": "SECRET_KEY", "value": maskedValue},
+		},
+		{
+			name: "valueFrom of allowlisted name is unchanged",
+			env:  map[string]any{"name": allowed, "valueFrom": fromSecret},
+			want: map[string]any{"name": allowed, "valueFrom": fromSecret},
+		},
+		{
+			name: "valueFrom of other name is unchanged",
+			env:  map[string]any{"name": "FROM_SECRET", "valueFrom": fromSecret},
+			want: map[string]any{"name": "FROM_SECRET", "valueFrom": fromSecret},
+		},
+	}
+
+	for _, containerType := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		for _, tt := range tests {
+			t.Run(containerType+"/"+tt.name, func(t *testing.T) {
+				build := func(env map[string]any) *unstructured.Unstructured {
+					return &unstructured.Unstructured{Object: map[string]any{
+						"apiVersion": "v1",
+						"kind":       "Pod",
+						"spec": map[string]any{
+							containerType: []any{
+								map[string]any{"name": "c", "env": []any{env}},
+							},
+						},
+					}}
+				}
+				input := build(tt.env)
+				err := MaskEnvironmentVariables(input)
+				assert.NoError(t, err)
+				assert.Equal(t, build(tt.want), input)
+			})
+		}
+	}
+}
+
 func TestLivenessMux(t *testing.T) {
 	mux := livenessMux()
 	tests := []struct {

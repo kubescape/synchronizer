@@ -35,6 +35,14 @@ import (
 
 const maskedValue = "XXXXXX"
 
+// unmaskedEnvNames lists the exact names of environment variables whose literal value is kept
+// when masking. ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER is a non-secret ARC (Actions Runner Controller)
+// setting that the backend needs to tell whether workflow code can run in the runner pod.
+// The list is hard-coded on purpose: do not add names that can carry secrets.
+var unmaskedEnvNames = map[string]struct{}{
+	"ACTIONS_RUNNER_REQUIRE_JOB_CONTAINER": {},
+}
+
 func NewMsgId() string {
 	return uuid.NewString()
 }
@@ -305,8 +313,13 @@ func FileContent(path string) []byte {
 	return b
 }
 
+func isUnmaskedEnvName(name string) bool {
+	_, ok := unmaskedEnvNames[name]
+	return ok
+}
+
 // MaskEnvironmentVariables finds and masks the `value` of all environment variables
-// in a workload's containers (main, init, and ephemeral).
+// in a workload's containers (main, init, and ephemeral), except for the names in unmaskedEnvNames.
 // It modifies the input object in place.
 func MaskEnvironmentVariables(un *unstructured.Unstructured) error {
 	if un == nil {
@@ -331,7 +344,10 @@ func MaskEnvironmentVariables(un *unstructured.Unstructured) error {
 				if !ok {
 					continue
 				}
-				// Only mask if 'value' field exists. 'valueFrom' is left untouched.
+				// Only mask if 'value' field exists, except for allowlisted names. 'valueFrom' is left untouched.
+				if name, _ := envVar["name"].(string); isUnmaskedEnvName(name) {
+					continue
+				}
 				if _, ok := envVar["value"]; ok {
 					err := unstructured.SetNestedField(envVar, maskedValue, "value")
 					if err != nil {
