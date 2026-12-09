@@ -11,11 +11,13 @@ import (
 	"github.com/kubescape/synchronizer/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type sentMessage struct {
@@ -117,4 +119,75 @@ func TestClient_processEvents_PodCreatedAndDeletedWithinCooldown(t *testing.T) {
 			assert.Empty(t, c.ShadowObjects, "the shadow copy is dropped with the object")
 		})
 	}
+}
+
+// The same through the watch loop: a watch delivers a pod's whole life within one
+// cooldown window, and the pod is gone from the API server before anything is sent.
+// A pod owned by another pod (as a CI runner's job pod can be) is synced; a pod owned
+// by a ReplicaSet in the same window stays filtered out.
+func TestClient_watchRetry_ShortLivedPodReachesBackend(t *testing.T) {
+	res := schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+	dyn := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{res: "PodList"})
+	watchers := make(chan *watch.FakeWatcher, 1)
+	dyn.PrependWatchReactor("pods", func(k8stesting.Action) (bool, watch.Interface, error) {
+		w := watch.NewFake()
+		watchers <- w
+		return true, w, nil
+	})
+	rec := &recordingCallbacks{}
+	c := &Client{
+		dynamicClient: dyn,
+		kind:          &domain.Kind{Version: "v1", Resource: "pods"},
+		res:           res,
+		callbacks:     rec.callbacks(),
+		ShadowObjects: map[string][]byte{},
+		Strategy:      domain.PatchStrategy,
+	}
+	pod := func(name, phase string, owner map[string]any) *unstructured.Unstructured {
+		p := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata":   map[string]any{"name": name, "namespace": "runners", "resourceVersion": "1"},
+			"spec":       map[string]any{"containers": []any{map[string]any{"name": "job", "image": "busybox"}}},
+			"status":     map[string]any{"phase": phase},
+		}}
+		if owner != nil {
+			p.Object["metadata"].(map[string]any)["ownerReferences"] = []any{owner}
+		}
+		return p
+	}
+	byRunner := map[string]any{"apiVersion": "v1", "kind": "Pod", "name": "runner", "uid": "1"}
+	byReplicaSet := map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web", "uid": "2"}
+
+	q := utils.NewCooldownQueue()
+	go func() { _ = c.processEvents(context.TODO(), q.ResultChan) }()
+	// the goroutine is left running, see TestCP_WatchRetry_ViaFakeStorageWatcher
+	go c.watchRetry(context.TODO(), metav1.ListOptions{}, q)
+	var w *watch.FakeWatcher
+	select {
+	case w = <-watchers:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no watch was opened")
+	}
+	for _, phase := range []string{"Pending", "Running"} {
+		w.Add(pod("web-1", phase, byReplicaSet))
+		w.Modify(pod("job-workflow", phase, byRunner))
+		time.Sleep(100 * time.Millisecond)
+	}
+	w.Delete(pod("web-1", "Succeeded", byReplicaSet))
+	w.Delete(pod("job-workflow", "Succeeded", byRunner))
+
+	require.Eventually(t, func() bool { return len(rec.messages()) >= 2 }, 10*time.Second, 50*time.Millisecond)
+	// nothing else arrives once the deletes are through
+	time.Sleep(2 * time.Second)
+	sent := rec.messages()
+	require.Len(t, sent, 2)
+	assert.Equal(t, "PutObject", sent[0].event)
+	assert.Equal(t, "job-workflow", sent[0].name)
+	var stored map[string]any
+	require.NoError(t, json.Unmarshal(sent[0].object, &stored))
+	assert.Equal(t, "Running", stored["status"].(map[string]any)["phase"])
+	assert.Equal(t, "DeleteObject", sent[1].event)
+	assert.Equal(t, "job-workflow", sent[1].name)
 }
