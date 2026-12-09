@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/watch"
 )
@@ -361,4 +362,43 @@ func TestCooldownQueue_StopUnblocksDeleteForward(t *testing.T) {
 	}
 	for range q.ResultChan { //nolint:revive // drain until closed
 	}
+}
+
+// An eviction already taken out of the cache but not yet delivered (its callback
+// waiting for the consumer) must not deliver an older state after a newer one was
+// forwarded directly on delete. The same check drops a duplicate of the forwarded event.
+func TestCooldownQueue_StaleEvictionAfterForwardIsDropped(t *testing.T) {
+	q := NewCooldownQueue()
+	defer q.Stop()
+	v1 := watch.Event{Type: watch.Modified, Object: namedPod("job", "Pending")}
+	v2 := watch.Event{Type: watch.Modified, Object: namedPod("job", "Running")}
+	gone := watch.Event{Type: watch.Deleted, Object: namedPod("job", "Succeeded")}
+	key := makeEventKey(v1)
+
+	q.Enqueue(v1)
+	// what the evicter holds after removing v1 from the cache, before delivering it
+	stale, found := q.seenEvents.Get(key)
+	require.True(t, found)
+	q.seenEvents.Remove(key)
+
+	collected := make(chan []timedEvent)
+	go func() { collected <- collectEvents(q, time.Now(), time.Second) }()
+	q.Enqueue(v2)
+	// an eviction of v2 racing the forward below
+	duplicate, found := q.seenEvents.Get(key)
+	require.True(t, found)
+	q.Enqueue(gone) // forwards v2 at once; gone waits its cooldown
+
+	// the parked eviction resumes with v1, then the racing one with v2
+	for _, late := range []any{stale, duplicate} {
+		q.state.mu.RLock()
+		q.state.emit(key, late)
+		q.state.mu.RUnlock()
+	}
+	got := <-collected
+	events := make([]watch.Event, len(got))
+	for i, g := range got {
+		events[i] = g.event
+	}
+	assert.Equal(t, []watch.Event{v2}, events, "only the forwarded state, the delete still waits")
 }
