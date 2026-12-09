@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+
+	"github.com/kubescape/synchronizer/config"
 )
 
 // namespaceFilters publishes complete, immutable snapshots to all resource clients.
@@ -31,19 +33,17 @@ func (l *namespaceList) UnmarshalJSON(data []byte) error {
 	}
 	switch v := value.(type) {
 	case string:
-		*l = namespaceList{}
-		if v != "" {
-			*l = strings.Split(v, ",")
-		}
+		*l = config.CleanNamespaceList(strings.Split(v, ","))
 	case []any:
-		*l = make(namespaceList, 0, len(v))
+		items := make([]string, 0, len(v))
 		for _, item := range v {
 			s, ok := item.(string)
 			if !ok {
 				return fmt.Errorf("namespace list entries must be strings")
 			}
-			*l = append(*l, s)
+			items = append(items, s)
 		}
+		*l = config.CleanNamespaceList(items)
 	default:
 		return fmt.Errorf("namespace list must be a string or an array of strings")
 	}
