@@ -33,6 +33,7 @@ jobs:
     secrets: inherit
 
   component-tests:
+    if: ${{ github.event.pull_request.head.repo.fork == false }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -71,11 +72,25 @@ jobs:
         run: go version
 
       - name: Checkout db-migrations
+        env:
+          DB_MIGRATIONS_GH_USER: ${{ secrets.DB_MIGRATIONS_GH_USER }}
+          DB_MIGRATIONS_GH_TOKEN: ${{ secrets.DB_MIGRATIONS_GH_TOKEN }}
         run: |
-          git clone --depth=1 https://${{ secrets.DB_MIGRATIONS_GH_USER }}:${{ secrets.DB_MIGRATIONS_GH_TOKEN }}@github.com/armosec/db-migrations.git /tmp/db-migrations
+          git clone --depth=1 "https://${DB_MIGRATIONS_GH_USER}:${DB_MIGRATIONS_GH_TOKEN}@github.com/armosec/db-migrations.git" /tmp/db-migrations
           echo "LOCAL_FILE_MIGRATION_PATH=/tmp/db-migrations/postgres/hot_migrations" >> $GITHUB_ENV
 
       - name: Run test
+        env:
+          INGESTERS_READ_TOKEN: ${{ secrets.INGESTERS_READ_TOKEN }}
         run: |
-          echo "machine github.com login git password ${{ secrets.INGESTERS_READ_TOKEN }}" > ~/.netrc
+          echo "machine github.com login git password ${INGESTERS_READ_TOKEN}" > ~/.netrc
           cd tests && go test -v ./... -run ${{ matrix.test }} --timeout=40m --tags=integration
+
+  component-tests-unavailable:
+    if: ${{ github.event.pull_request.head.repo.fork }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Component tests require private credentials
+        run: |
+          echo "Component tests were skipped for this fork pull request because they require private armosec/db-migrations credentials."
+          echo "A maintainer can run the trusted 'component-tests (trusted)' workflow for this pull request after review."

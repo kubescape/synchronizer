@@ -1,0 +1,72 @@
+name: component-tests (trusted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to test"
+        required: true
+        type: number
+
+permissions: read-all
+
+concurrency:
+  group: component-tests-trusted-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  component-tests:
+    name: component-tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [
+          "TestSynchronizer_TC01_InCluster",
+          "TestSynchronizer_TC01_Backend",
+          "TestSynchronizer_TC02_InCluster",
+          "TestSynchronizer_TC02_Backend",
+          "TestSynchronizer_TC03",
+          "TestSynchronizer_TC04_InCluster",
+          "TestSynchronizer_TC04_Backend",
+          "TestSynchronizer_TC05_InCluster",
+          "TestSynchronizer_TC05_Backend",
+          "TestSynchronizer_TC06",
+          "TestSynchronizer_TC07",
+          "TestSynchronizer_TC08",
+          "TestSynchronizer_TC09",
+          "TestSynchronizer_TC10",
+          "TestSynchronizer_TC11",
+          "TestSynchronizer_TC12",
+          "TestSynchronizer_TC13_HTTPEndpoint",
+        ]
+    steps:
+      - name: Checkout pull request merge commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/pull/${{ inputs.pr_number }}/merge
+
+      - name: Set up Go
+        env:
+          CGO_ENABLED: 0
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Print Go version
+        run: go version
+
+      - name: Checkout db-migrations
+        env:
+          DB_MIGRATIONS_GH_USER: ${{ secrets.DB_MIGRATIONS_GH_USER }}
+          DB_MIGRATIONS_GH_TOKEN: ${{ secrets.DB_MIGRATIONS_GH_TOKEN }}
+        run: |
+          git clone --depth=1 "https://${DB_MIGRATIONS_GH_USER}:${DB_MIGRATIONS_GH_TOKEN}@github.com/armosec/db-migrations.git" /tmp/db-migrations
+          echo "LOCAL_FILE_MIGRATION_PATH=/tmp/db-migrations/postgres/hot_migrations" >> $GITHUB_ENV
+
+      - name: Run test
+        env:
+          INGESTERS_READ_TOKEN: ${{ secrets.INGESTERS_READ_TOKEN }}
+        run: |
+          echo "machine github.com login git password ${INGESTERS_READ_TOKEN}" > ~/.netrc
+          cd tests && go test -v ./... -run ${{ matrix.test }} --timeout=40m --tags=integration
