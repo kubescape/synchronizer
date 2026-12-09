@@ -7,16 +7,74 @@ on:
         description: "Pull request number to test"
         required: true
         type: number
+      head_sha:
+        description: "Reviewed PR head SHA (immutable). The workflow fails closed if the PR head changes."
+        required: true
+        type: string
 
-permissions: read-all
+permissions:
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: component-tests-trusted-${{ inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
+  verify:
+    name: verify-reviewed-revision
+    runs-on: ubuntu-latest
+    outputs:
+      head_sha: ${{ steps.verify.outputs.head_sha }}
+      base_sha: ${{ steps.verify.outputs.base_sha }}
+      merge_sha: ${{ steps.verify.outputs.merge_sha }}
+    steps:
+      - name: Verify reviewed PR revision
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          pr=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/pulls/${PR_NUMBER}")
+          head_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')
+          base_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys; print(json.load(sys.stdin)["base"]["sha"])')
+          merge_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys; v=json.load(sys.stdin).get("merge_commit_sha"); print(v or "")')
+          state=$(printf '%s' "$pr" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+
+          if [ "$state" != "open" ]; then
+            echo "PR #${PR_NUMBER} is not open (state=$state); refusing to run trusted tests." >&2
+            exit 1
+          fi
+          if [ "$head_sha" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "PR head SHA changed or does not match reviewed revision." >&2
+            echo "expected=$EXPECTED_HEAD_SHA actual=$head_sha" >&2
+            exit 1
+          fi
+          if [ -z "$merge_sha" ] || [ "$merge_sha" = "null" ]; then
+            echo "PR merge commit is not available; refusing to run trusted tests." >&2
+            exit 1
+          fi
+
+          echo "Verified reviewed PR revision:"
+          echo "  pr=$PR_NUMBER"
+          echo "  head_sha=$head_sha"
+          echo "  base_sha=$base_sha"
+          echo "  merge_sha=$merge_sha"
+
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "merge_sha=$merge_sha" >> "$GITHUB_OUTPUT"
+
   component-tests:
     name: component-tests
+    needs: verify
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -41,10 +99,54 @@ jobs:
           "TestSynchronizer_TC13_HTTPEndpoint",
         ]
     steps:
-      - name: Checkout pull request merge commit
+      - name: Verify reviewed PR revision before exposing credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          EXPECTED_HEAD_SHA: ${{ needs.verify.outputs.head_sha }}
+          EXPECTED_BASE_SHA: ${{ needs.verify.outputs.base_sha }}
+          EXPECTED_MERGE_SHA: ${{ needs.verify.outputs.merge_sha }}
+        run: |
+          set -euo pipefail
+          pr=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/pulls/${PR_NUMBER}")
+          head_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')
+          base_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys; print(json.load(sys.stdin)["base"]["sha"])')
+          merge_sha=$(printf '%s' "$pr" | python3 -c 'import json,sys; v=json.load(sys.stdin).get("merge_commit_sha"); print(v or "")')
+          state=$(printf '%s' "$pr" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])')
+
+          if [ "$state" != "open" ]; then
+            echo "PR #${PR_NUMBER} is not open (state=$state); refusing to run trusted tests." >&2
+            exit 1
+          fi
+          if [ "$head_sha" != "$EXPECTED_HEAD_SHA" ] || [ "$base_sha" != "$EXPECTED_BASE_SHA" ] || [ "$merge_sha" != "$EXPECTED_MERGE_SHA" ]; then
+            echo "PR revision changed after verification; refusing to run trusted tests." >&2
+            echo "expected head/base/merge: $EXPECTED_HEAD_SHA / $EXPECTED_BASE_SHA / $EXPECTED_MERGE_SHA" >&2
+            echo "actual   head/base/merge: $head_sha / $base_sha / $merge_sha" >&2
+            exit 1
+          fi
+          echo "Revision verified before exposing credentials: head=$head_sha base=$base_sha merge=$merge_sha"
+
+      - name: Checkout verified pull request merge commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: refs/pull/${{ inputs.pr_number }}/merge
+          ref: ${{ needs.verify.outputs.merge_sha }}
+
+      - name: Confirm checked out revision
+        env:
+          EXPECTED_MERGE_SHA: ${{ needs.verify.outputs.merge_sha }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$EXPECTED_MERGE_SHA" ]; then
+            echo "Checked out unexpected commit: $actual (expected $EXPECTED_MERGE_SHA)" >&2
+            exit 1
+          fi
+          echo "Checked out verified merge commit: $actual"
 
       - name: Set up Go
         env:
