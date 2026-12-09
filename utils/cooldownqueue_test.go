@@ -192,3 +192,173 @@ func TestCooldownQueue_StopUnblocksEviction(t *testing.T) {
 	_, open := <-q.ResultChan
 	assert.False(t, open)
 }
+
+func namedPod(name, phase string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": name, "namespace": "default"},
+		"spec":       map[string]any{"containers": []any{map[string]any{"name": "job", "image": "busybox"}}},
+		"status":     map[string]any{"phase": phase},
+	}}
+}
+
+type timedEvent struct {
+	event watch.Event
+	at    time.Duration
+}
+
+// collectEvents reads ResultChan until no event arrives for the given quiet period,
+// recording when each event was received relative to start.
+func collectEvents(q *CooldownQueue, start time.Time, quiet time.Duration) []timedEvent {
+	var got []timedEvent
+	for {
+		select {
+		case e, ok := <-q.ResultChan:
+			if !ok {
+				return got
+			}
+			got = append(got, timedEvent{event: e, at: time.Since(start)})
+		case <-time.After(quiet):
+			return got
+		}
+	}
+}
+
+// A delete arriving while an add or update for the same object is still in its
+// cooldown must not replace it: the object would never be sent, only its deletion.
+// The pending event is forwarded at once as Modified (so it carries the full object)
+// and the delete then waits its own cooldown.
+func TestCooldownQueue_DeleteKeepsPendingEvent(t *testing.T) {
+	created := namedPod("job", "Pending")
+	running := namedPod("job", "Running")
+	succeeded := namedPod("job", "Succeeded")
+	other := namedPod("other", "Running")
+	tests := []struct {
+		name     string
+		inEvents []watch.Event
+		want     []watch.Event
+		// index in want of the first event that must wait a full cooldown
+		cooledFrom int
+	}{
+		{
+			name: "added then deleted",
+			inEvents: []watch.Event{
+				{Type: watch.Added, Object: created},
+				{Type: watch.Deleted, Object: succeeded},
+			},
+			want: []watch.Event{
+				{Type: watch.Modified, Object: created},
+				{Type: watch.Deleted, Object: succeeded},
+			},
+			cooledFrom: 1,
+		},
+		{
+			name: "added, modified, then deleted",
+			inEvents: []watch.Event{
+				{Type: watch.Added, Object: created},
+				{Type: watch.Modified, Object: running},
+				{Type: watch.Deleted, Object: succeeded},
+			},
+			want: []watch.Event{
+				{Type: watch.Modified, Object: running},
+				{Type: watch.Deleted, Object: succeeded},
+			},
+			cooledFrom: 1,
+		},
+		{
+			name: "modified twice collapses",
+			inEvents: []watch.Event{
+				{Type: watch.Modified, Object: created},
+				{Type: watch.Modified, Object: running},
+			},
+			want:       []watch.Event{{Type: watch.Modified, Object: running}},
+			cooledFrom: 0,
+		},
+		{
+			name:       "lone delete is a single event",
+			inEvents:   []watch.Event{{Type: watch.Deleted, Object: succeeded}},
+			want:       []watch.Event{{Type: watch.Deleted, Object: succeeded}},
+			cooledFrom: 0,
+		},
+		{
+			name: "deleted twice is a single event",
+			inEvents: []watch.Event{
+				{Type: watch.Deleted, Object: running},
+				{Type: watch.Deleted, Object: succeeded},
+			},
+			want:       []watch.Event{{Type: watch.Deleted, Object: succeeded}},
+			cooledFrom: 0,
+		},
+		{
+			name: "delete of another object leaves a pending event alone",
+			inEvents: []watch.Event{
+				{Type: watch.Added, Object: created},
+				{Type: watch.Deleted, Object: other},
+			},
+			want: []watch.Event{
+				{Type: watch.Added, Object: created},
+				{Type: watch.Deleted, Object: other},
+			},
+			cooledFrom: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			q := NewCooldownQueue()
+			defer q.Stop()
+			start := time.Now()
+			// read concurrently, as the client does: forwarding a pending event
+			// waits for the consumer
+			collected := make(chan []timedEvent)
+			go func() { collected <- collectEvents(q, start, defaultExpiration+3*evictionInterval) }()
+			for _, e := range tt.inEvents {
+				q.Enqueue(e)
+				time.Sleep(100 * time.Millisecond)
+			}
+			got := <-collected
+			gotEvents := make([]watch.Event, len(got))
+			for i, g := range got {
+				gotEvents[i] = g.event
+			}
+			if tt.cooledFrom == 0 {
+				// order between different keys evicted on the same tick is not defined
+				sort.Slice(gotEvents, func(i, j int) bool {
+					return gotEvents[i].Object.(*unstructured.Unstructured).GetName() < gotEvents[j].Object.(*unstructured.Unstructured).GetName()
+				})
+			}
+			assert.Equal(t, tt.want, gotEvents)
+			for i, g := range got {
+				if i < tt.cooledFrom {
+					assert.Less(t, g.at, time.Second, "event %d should be forwarded at once", i)
+				} else {
+					assert.GreaterOrEqual(t, g.at, defaultExpiration-evictionInterval, "event %d should wait for the cooldown", i)
+				}
+			}
+		})
+	}
+}
+
+// Stop must not hang while Enqueue is forwarding a pending event nobody reads.
+func TestCooldownQueue_StopUnblocksDeleteForward(t *testing.T) {
+	q := NewCooldownQueue()
+	q.Enqueue(watch.Event{Type: watch.Added, Object: namedPod("job", "Pending")})
+	enqueued := make(chan struct{})
+	go func() {
+		q.Enqueue(watch.Event{Type: watch.Deleted, Object: namedPod("job", "Succeeded")})
+		close(enqueued)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	stopped := make(chan struct{})
+	go func() { q.Stop(); close(stopped) }()
+	for _, done := range []chan struct{}{stopped, enqueued} {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Stop blocked on a forward without a consumer")
+		}
+	}
+	for range q.ResultChan { //nolint:revive // drain until closed
+	}
+}

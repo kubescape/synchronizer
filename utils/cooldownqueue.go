@@ -20,6 +20,12 @@ const (
 // When a client puts an event into a queue, it waits for a cooldown period before
 // the event is forwarded to the consumer. If and event for the same key is put into the queue
 // again before the cooldown period is over, the event is overridden and the cooldown period is reset.
+//
+// The exception is a Deleted event that arrives while an Added or Modified event for the
+// same key is still pending: the pending event is forwarded at once, as Modified so that the
+// consumer sends the full object, and the Deleted event then waits its own cooldown.
+// Otherwise an object created and deleted within one cooldown period would only ever be
+// seen by the consumer as a deletion.
 type CooldownQueue struct {
 	state      *cooldownQueueState
 	stopOnce   sync.Once
@@ -86,7 +92,37 @@ func (q *CooldownQueue) Enqueue(e watch.Event) {
 		return
 	}
 	eventKey := makeEventKey(e)
+	if e.Type == watch.Deleted {
+		q.forwardPending(eventKey)
+	}
 	q.seenEvents.Set(eventKey, e)
+}
+
+// forwardPending forwards a pending Added or Modified event for eventKey at once,
+// as Modified. The caller must hold the state read lock. Like an eviction, it
+// waits until the consumer reads the event or the queue is stopped.
+//
+// Get and Remove are not atomic with the cache's eviction: if the pending event
+// expires at the same moment it can be forwarded twice, which only repeats a put.
+// It cannot be forwarded after the Deleted event set next, since that one is
+// forwarded by the same eviction goroutine, a full cooldown later.
+func (q *CooldownQueue) forwardPending(eventKey string) {
+	value, found := q.seenEvents.Get(eventKey)
+	if !found {
+		return
+	}
+	pending, ok := value.(watch.Event)
+	if !ok || (pending.Type != watch.Added && pending.Type != watch.Modified) {
+		return
+	}
+	q.seenEvents.Remove(eventKey)
+	// Added makes the consumer send only a checksum and fetch the object later,
+	// when it is already gone; Modified sends the object held in the event.
+	pending.Type = watch.Modified
+	select {
+	case <-q.state.done:
+	case q.innerChan <- pending:
+	}
 }
 
 func (q *CooldownQueue) Stop() {
