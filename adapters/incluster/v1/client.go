@@ -255,17 +255,14 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 				exitFatal = false
 				return backoff.Permanent(err)
 			}
+			dropGoneVersion(&watchOpts, err)
 			return fmt.Errorf("client resource: %w", err)
 		}
 		logger.L().Info("starting watch", helpers.String("resource", c.res.Resource))
 		delivered := false
 		for {
 			event, chanActive := <-watcher.ResultChan()
-			// set resource version to resume watch from
-			// inspired by https://github.com/kubernetes/client-go/blob/5a0a4247921dd9e72d158aaa6c1ee124aba1da80/tools/watch/retrywatcher.go#L157
-			if metaObject, ok := event.Object.(resourceVersionGetter); ok {
-				watchOpts.ResourceVersion = metaObject.GetResourceVersion()
-			}
+			resumeFrom(&watchOpts, event)
 			if eventQueue.Closed() {
 				watcher.Stop()
 				return backoff.Permanent(errors.New("event queue closed"))
@@ -298,6 +295,31 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 		if exitFatal {
 			os.Exit(1)
 		}
+	}
+}
+
+// resumeFrom records where the next watch resumes, the way client-go's RetryWatcher does
+// (https://github.com/kubernetes/client-go/blob/5a0a4247921dd9e72d158aaa6c1ee124aba1da80/tools/watch/retrywatcher.go#L157):
+// at the version of the last object received, or from the current state when the server
+// says that version is gone. An error event carries a Status, not an object, and its
+// empty version is not a place to resume: taking it restarted the watch from scratch
+// after any error and replayed every object.
+func resumeFrom(opts *metav1.ListOptions, event watch.Event) {
+	switch event.Type {
+	case watch.Added, watch.Modified, watch.Deleted, watch.Bookmark:
+		if metaObject, ok := event.Object.(resourceVersionGetter); ok {
+			opts.ResourceVersion = metaObject.GetResourceVersion()
+		}
+	case watch.Error:
+		dropGoneVersion(opts, k8sErrors.FromObject(event.Object))
+	}
+}
+
+// dropGoneVersion forgets the resume version when err says the server no longer has it,
+// whether the server said so in an event or by refusing the watch request itself.
+func dropGoneVersion(opts *metav1.ListOptions, err error) {
+	if k8sErrors.IsResourceExpired(err) || k8sErrors.IsGone(err) {
+		opts.ResourceVersion = ""
 	}
 }
 
