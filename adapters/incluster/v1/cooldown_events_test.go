@@ -170,11 +170,12 @@ func TestClient_watchRetry_ShortLivedPodReachesBackend(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("no watch was opened")
 	}
-	for _, phase := range []string{"Pending", "Running"} {
-		w.Add(pod("web-1", phase, byReplicaSet))
-		w.Modify(pod("job-workflow", phase, byRunner))
-		time.Sleep(100 * time.Millisecond)
-	}
+	w.Add(pod("web-1", "Pending", byReplicaSet))
+	w.Add(pod("job-workflow", "Pending", byRunner))
+	time.Sleep(100 * time.Millisecond)
+	w.Modify(pod("web-1", "Running", byReplicaSet))
+	w.Modify(pod("job-workflow", "Running", byRunner))
+	time.Sleep(100 * time.Millisecond)
 	w.Delete(pod("web-1", "Succeeded", byReplicaSet))
 	w.Delete(pod("job-workflow", "Succeeded", byRunner))
 
