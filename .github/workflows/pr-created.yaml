@@ -7,7 +7,6 @@ on:
     paths-ignore:
       - '*.md'
       - '*.yaml'
-      - '.github/workflows/*'
 env:
   DB_MIGRATIONS_GH_USER: ${{ secrets.DB_MIGRATIONS_GH_USER }}
   DB_MIGRATIONS_GH_TOKEN: ${{ secrets.DB_MIGRATIONS_GH_TOKEN }}
