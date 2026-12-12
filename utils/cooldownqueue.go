@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -31,12 +32,23 @@ const (
 //
 // Every send to the consumer waits until the consumer reads the event or the queue
 // is stopped; no event is dropped while the queue is running.
+//
+// A queue that is discarded without Stop is stopped once it becomes unreachable,
+// so its relay goroutines and cache are released too.
 type CooldownQueue struct {
-	queue    *cooldownqueue.CooldownQueue[queuedEvent]
-	state    *cooldownQueueState
-	stopOnce sync.Once
+	stopper *queueStopper
+	state   *cooldownQueueState
 	// public channel for reading events
 	ResultChan <-chan watch.Event
+}
+
+// queueStopper stops a queue. It is shared by Stop and by the cleanup that runs
+// once the CooldownQueue is unreachable, so it must not reference the
+// CooldownQueue.
+type queueStopper struct {
+	once  sync.Once
+	queue *cooldownqueue.CooldownQueue[queuedEvent]
+	state *cooldownQueueState
 }
 
 type cooldownQueueState struct {
@@ -87,10 +99,15 @@ func NewCooldownQueueWithParams(expiration, interval time.Duration) *CooldownQue
 		pending:   map[string]queuedEvent{},
 	}
 	queue := cooldownqueue.NewCooldownQueue[queuedEvent](expiration, interval)
-	// The relay holds the state and the generic queue's channel, never the generic
-	// queue itself, so a discarded queue still releases its cache.
+	// Neither relay references the CooldownQueue, so a discarded queue becomes
+	// unreachable while they are still running. The cleanup then stops it: the
+	// generic queue's relay returns on done and closes its result channel, which
+	// ends state.relay.
 	go state.relay(queue.ResultChan())
-	return &CooldownQueue{queue: queue, state: state, ResultChan: events}
+	stopper := &queueStopper{queue: queue, state: state}
+	q := &CooldownQueue{stopper: stopper, state: state, ResultChan: events}
+	runtime.AddCleanup(q, (*queueStopper).stop, stopper)
+	return q
 }
 
 // relay delivers the evictions of the generic queue until it is stopped.
@@ -172,7 +189,7 @@ func (q *CooldownQueue) Enqueue(e watch.Event) {
 	qe := queuedEvent{event: e, key: eventKey, seq: s.seq}
 	s.pending[eventKey] = qe
 	// Under pendingMu, so the cache gets the events of a key in sequence order.
-	q.queue.Enqueue(qe, eventKey)
+	q.stopper.queue.Enqueue(qe, eventKey)
 }
 
 // forwardPending forwards a pending Added or Modified event for eventKey at once,
@@ -208,11 +225,15 @@ func (q *CooldownQueue) forwardPending(eventKey string) {
 // Stop stops the queue and closes ResultChan. Events still in their cooldown are
 // dropped. It is safe to call more than once and concurrently with Enqueue.
 func (q *CooldownQueue) Stop() {
-	q.stopOnce.Do(func() {
-		s := q.state
+	q.stopper.stop()
+}
+
+func (st *queueStopper) stop() {
+	st.once.Do(func() {
+		s := st.state
 		// Unblock a send waiting for a consumer before waiting for its read lock.
 		close(s.done)
-		q.queue.Stop()
+		st.queue.Stop()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		close(s.out)

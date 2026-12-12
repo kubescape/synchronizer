@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"maps"
 	"runtime"
 	"sort"
 	"strings"
@@ -16,8 +17,15 @@ import (
 
 // The cache wrapper's finalizer must be able to stop its eviction goroutine.
 // A callback that retains the queue also retains that wrapper, preventing GC.
+// Every other goroutine the queue starts must end too, whether it is stopped or
+// only discarded.
 func TestCooldownQueue_DiscardReleasesEvicter(t *testing.T) {
-	evicters := func() map[string]bool {
+	queueGoroutines := []string{
+		"istio.io/pkg/cache.(*ttlCache).evicter(",
+		"github.com/kubescape/node-agent/pkg/cooldownqueue.NewCooldownQueue[",
+		"github.com/kubescape/synchronizer/utils.(*cooldownQueueState).relay(",
+	}
+	queueGoroutineIDs := func() map[string]bool {
 		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		if n == len(buf) {
@@ -25,8 +33,10 @@ func TestCooldownQueue_DiscardReleasesEvicter(t *testing.T) {
 		}
 		ids := make(map[string]bool)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
-			if strings.Contains(stack, "istio.io/pkg/cache.(*ttlCache).evicter(") {
-				ids[strings.Fields(stack)[1]] = true
+			for _, fn := range queueGoroutines {
+				if strings.Contains(stack, fn) {
+					ids[strings.Fields(stack)[1]] = true
+				}
 			}
 		}
 		return ids
@@ -37,31 +47,40 @@ func TestCooldownQueue_DiscardReleasesEvicter(t *testing.T) {
 			name = "stopped"
 		}
 		t.Run(name, func(t *testing.T) {
-			before := evicters()
+			before := queueGoroutineIDs()
 			q := NewCooldownQueue()
 			if stopped {
 				q.Enqueue(podAdded)
 				q.Stop()
 			}
+			newIDs := func() map[string]bool {
+				ids := queueGoroutineIDs()
+				for id := range before {
+					delete(ids, id)
+				}
+				return ids
+			}
+			// Wait until the queue's goroutines have started: the set is not
+			// empty and no longer changes.
 			var created map[string]bool
 			assert.Eventually(t, func() bool {
-				created = evicters()
-				for id := range before {
-					delete(created, id)
-				}
-				return len(created) > 0
+				prev := newIDs()
+				time.Sleep(20 * time.Millisecond)
+				created = newIDs()
+				return len(created) > 0 && maps.Equal(prev, created)
 			}, time.Second, time.Millisecond)
+			t.Logf("tracking %d goroutines started by the queue", len(created))
 			runtime.KeepAlive(q)
 			q = nil
 			assert.Eventually(t, func() bool {
 				runtime.GC()
-				for id := range evicters() {
+				for id := range queueGoroutineIDs() {
 					if created[id] {
 						return false
 					}
 				}
 				return true
-			}, 5*time.Second, 10*time.Millisecond, "discarded queue retained its cache eviction goroutine")
+			}, 5*time.Second, 10*time.Millisecond, "queue retained a goroutine after it was discarded")
 		})
 	}
 }
