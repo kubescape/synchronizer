@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/watch"
 )
 
 // The cache wrapper's finalizer must be able to stop its eviction goroutine.
 // A callback that retains the queue also retains that wrapper, preventing GC.
-// Note: The node-agent's queue requires Stop() to be called to release the relay goroutine.
 func TestCooldownQueue_DiscardReleasesEvicter(t *testing.T) {
 	evicters := func() map[string]bool {
 		buf := make([]byte, 1<<20)
@@ -31,32 +31,39 @@ func TestCooldownQueue_DiscardReleasesEvicter(t *testing.T) {
 		}
 		return ids
 	}
-	// Test with Stop() called - this is required for the node-agent's queue to release the relay goroutine
-	t.Run("stopped", func(t *testing.T) {
-		before := evicters()
-		q := NewCooldownQueue()
-		q.Enqueue(podAdded)
-		q.Stop()
-		var created map[string]bool
-		assert.Eventually(t, func() bool {
-			created = evicters()
-			for id := range before {
-				delete(created, id)
+	for _, stopped := range []bool{false, true} {
+		name := "discarded"
+		if stopped {
+			name = "stopped"
+		}
+		t.Run(name, func(t *testing.T) {
+			before := evicters()
+			q := NewCooldownQueue()
+			if stopped {
+				q.Enqueue(podAdded)
+				q.Stop()
 			}
-			return len(created) > 0
-		}, time.Second, time.Millisecond)
-		runtime.KeepAlive(q)
-		q = nil
-		assert.Eventually(t, func() bool {
-			runtime.GC()
-			for id := range evicters() {
-				if created[id] {
-					return false
+			var created map[string]bool
+			assert.Eventually(t, func() bool {
+				created = evicters()
+				for id := range before {
+					delete(created, id)
 				}
-			}
-			return true
-		}, 5*time.Second, 10*time.Millisecond, "stopped queue retained its cache eviction goroutine")
-	})
+				return len(created) > 0
+			}, time.Second, time.Millisecond)
+			runtime.KeepAlive(q)
+			q = nil
+			assert.Eventually(t, func() bool {
+				runtime.GC()
+				for id := range evicters() {
+					if created[id] {
+						return false
+					}
+				}
+				return true
+			}, 5*time.Second, 10*time.Millisecond, "discarded queue retained its cache eviction goroutine")
+		})
+	}
 }
 
 var (
@@ -183,10 +190,6 @@ func TestCooldownQueue_StopUnblocksEviction(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Stop blocked on an eviction without a consumer")
 	}
-	// Drain any buffered events
-	for range q.ResultChan {
-	}
-	// Now the channel should be closed
 	_, open := <-q.ResultChan
 	assert.False(t, open)
 }
@@ -359,4 +362,70 @@ func TestCooldownQueue_StopUnblocksDeleteForward(t *testing.T) {
 	}
 	for range q.ResultChan { //nolint:revive // drain until closed
 	}
+}
+
+// An eviction already taken out of the cache but not yet delivered (waiting for
+// the consumer) must not deliver an older state after a newer one was forwarded
+// directly on delete. The same check drops a duplicate of the forwarded event.
+func TestCooldownQueue_StaleEvictionAfterForwardIsDropped(t *testing.T) {
+	q := NewCooldownQueue()
+	defer q.Stop()
+	v1 := watch.Event{Type: watch.Modified, Object: namedPod("job", "Pending")}
+	v2 := watch.Event{Type: watch.Modified, Object: namedPod("job", "Running")}
+	gone := watch.Event{Type: watch.Deleted, Object: namedPod("job", "Succeeded")}
+	key := makeEventKey(v1)
+	pendingFor := func() queuedEvent {
+		q.state.pendingMu.Lock()
+		defer q.state.pendingMu.Unlock()
+		qe, found := q.state.pending[key]
+		require.True(t, found)
+		return qe
+	}
+
+	q.Enqueue(v1)
+	// what an eviction of v1 holds after the cache gave it up, before delivering it
+	stale := pendingFor()
+
+	collected := make(chan []timedEvent)
+	go func() { collected <- collectEvents(q, time.Now(), time.Second) }()
+	q.Enqueue(v2)
+	// an eviction of v2 racing the forward below
+	duplicate := pendingFor()
+	q.Enqueue(gone) // forwards v2 at once; gone waits its cooldown
+
+	// the parked eviction resumes with v1, then the racing one with v2
+	for _, late := range []queuedEvent{stale, duplicate} {
+		q.state.mu.RLock()
+		q.state.emit(late)
+		q.state.mu.RUnlock()
+	}
+	got := <-collected
+	events := make([]watch.Event, len(got))
+	for i, g := range got {
+		events[i] = g.event
+	}
+	assert.Equal(t, []watch.Event{v2}, events, "only the forwarded state, the delete still waits")
+}
+
+// The queue keeps an event only for its cooldown: once delivered, or forwarded
+// and then deleted, nothing is left for its key.
+func TestCooldownQueue_DeliveredEventsAreNotRetained(t *testing.T) {
+	t.Parallel()
+	q := NewCooldownQueue()
+	defer q.Stop()
+	// read concurrently: forwarding the pending event of c waits for the consumer
+	collected := make(chan []timedEvent)
+	go func() { collected <- collectEvents(q, time.Now(), defaultExpiration+3*evictionInterval) }()
+	q.Enqueue(watch.Event{Type: watch.Added, Object: namedPod("a", "Running")})
+	q.Enqueue(watch.Event{Type: watch.Modified, Object: namedPod("b", "Running")})
+	q.Enqueue(watch.Event{Type: watch.Added, Object: namedPod("c", "Pending")})
+	q.Enqueue(watch.Event{Type: watch.Deleted, Object: namedPod("c", "Succeeded")})
+	got := <-collected
+	assert.Len(t, got, 4)
+	q.state.pendingMu.Lock()
+	assert.Empty(t, q.state.pending)
+	q.state.pendingMu.Unlock()
+	q.state.sendMu.Lock()
+	assert.Empty(t, q.state.forwarded)
+	q.state.sendMu.Unlock()
 }
