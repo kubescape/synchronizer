@@ -550,6 +550,8 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 	_, err = c.dynamicClient.Resource(c.res).Namespace(id.Namespace).Create(context.Background(), &obj, metav1.CreateOptions{})
 	switch {
 	case k8sErrors.IsAlreadyExists(err), k8sErrors.IsForbidden(err):
+		// keep the payload's metadata so each retry merges it into a fresh read
+		incoming := runtime.DeepCopyJSONValue(obj.Object["metadata"]).(map[string]any)
 		retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			// retrieve the latest version before attempting update
 			// RetryOnConflict uses exponential backoff to avoid exhausting the apiserver
@@ -558,7 +560,7 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 				return getErr
 			}
 			// update the metadata
-			mergeMetadata(result.Object["metadata"].(map[string]any), obj.Object["metadata"].(map[string]any), backendOwnedMetadata[c.kind.String()])
+			mergeMetadata(result.Object["metadata"].(map[string]any), runtime.DeepCopyJSONValue(incoming).(map[string]any), backendOwnedMetadata[c.kind.String()])
 			if err := unstructured.SetNestedField(obj.Object, result.Object["metadata"], "metadata"); err != nil {
 				return fmt.Errorf("set nested field: %w", err)
 			}

@@ -703,3 +703,31 @@ func TestClient_PutObject_BackendOwnedAnnotations(t *testing.T) {
 		})
 	}
 }
+
+// TestClient_PutObject_RetryKeepsConcurrentClusterMetadata: a conflict retry merges against the fresh read, so a
+// cluster-only annotation changed during the first update keeps its new value.
+func TestClient_PutObject_RetryKeepsConcurrentClusterMetadata(t *testing.T) {
+	ctx := context.TODO()
+	kind := &domain.Kind{Group: "kubescape.io", Version: "v1alpha1", Resource: "sandboxpolicies"}
+	res := schema.GroupVersionResource{Group: kind.Group, Version: kind.Version, Resource: kind.Resource}
+	dyn := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{res: "SandboxPolicyList"},
+		sandboxObject("SandboxPolicy", map[string]any{"kubescape.io/compiled-from": "old", "customer": "initial"}))
+	updates := 0
+	dyn.PrependReactor("update", "sandboxpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
+		updates++
+		if updates > 1 {
+			return false, nil, nil
+		}
+		// a concurrent writer changes the cluster-only annotation, so this update conflicts
+		require.NoError(t, dyn.Tracker().Update(res, sandboxObject("SandboxPolicy", map[string]any{"kubescape.io/compiled-from": "old", "customer": "concurrent"}), "default"))
+		return true, nil, k8sErrors.NewConflict(res.GroupResource(), "sp", nil)
+	})
+	c := &Client{dynamicClient: dyn, kind: kind, res: res, ShadowObjects: map[string][]byte{}, Strategy: domain.CopyStrategy}
+	payload := []byte(`{"apiVersion":"kubescape.io/v1alpha1","kind":"SandboxPolicy","metadata":{"name":"sp","namespace":"default",` +
+		`"annotations":{"kubescape.io/compiled-from":"new"}},"spec":{"mode":"enforce"}}`)
+	require.NoError(t, c.PutObject(ctx, domain.KindName{Kind: kind, Name: "sp", Namespace: "default"}, "", payload))
+	got, err := dyn.Resource(res).Namespace("default").Get(ctx, "sp", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 2, updates)
+	assert.Equal(t, map[string]any{"kubescape.io/compiled-from": "new", "customer": "concurrent"}, got.Object["metadata"].(map[string]any)["annotations"])
+}
