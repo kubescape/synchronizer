@@ -435,7 +435,7 @@ func Test_mergeMetadata(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mergeMetadata(tt.args.existing, tt.args.new)
+			mergeMetadata(tt.args.existing, tt.args.new, false)
 			assert.EqualValues(t, map[string]any{"action-guid": "4e4f9032-d03f-459f-b280-17125c50f88b", "deployment.kubernetes.io/revision": "2"}, tt.args.existing["annotations"])
 		})
 	}
@@ -664,4 +664,42 @@ func TestClient_PatchObject_AppliedToExistingObject(t *testing.T) {
 	got, err := dyn.Resource(c.res).Namespace("default").Get(ctx, "cm", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "backend", got.Object["data"].(map[string]any)["test"])
+}
+
+func sandboxObject(kind string, annotations map[string]any) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "kubescape.io/v1alpha1",
+		"kind":       kind,
+		"metadata":   map[string]any{"name": "sp", "namespace": "default", "resourceVersion": "5", "annotations": annotations},
+		"spec":       map[string]any{"mode": "audit"},
+	}}
+}
+
+// TestClient_PutObject_BackendOwnedAnnotations: the backend owns a SandboxPolicy's annotations, so an update
+// takes its values; other kinds keep the cluster's values, and keys only the cluster has stay on both.
+func TestClient_PutObject_BackendOwnedAnnotations(t *testing.T) {
+	ctx := context.TODO()
+	tests := []struct {
+		kind, resource string
+		want           map[string]any
+	}{
+		{"SandboxPolicy", "sandboxpolicies", map[string]any{"kubescape.io/compiled-from": "new", "kubescape.io/desired-hash": "sha256:new", "customer": "kept"}},
+		{"OtherPolicy", "otherpolicies", map[string]any{"kubescape.io/compiled-from": "old", "kubescape.io/desired-hash": "sha256:old", "customer": "kept"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.resource, func(t *testing.T) {
+			kind := &domain.Kind{Group: "kubescape.io", Version: "v1alpha1", Resource: tt.resource}
+			res := schema.GroupVersionResource{Group: kind.Group, Version: kind.Version, Resource: kind.Resource}
+			payload := []byte(`{"apiVersion":"kubescape.io/v1alpha1","kind":"` + tt.kind + `","metadata":{"name":"sp","namespace":"default",` +
+				`"annotations":{"kubescape.io/compiled-from":"new","kubescape.io/desired-hash":"sha256:new"}},"spec":{"mode":"enforce"}}`)
+			dyn := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{res: tt.kind + "List"},
+				sandboxObject(tt.kind, map[string]any{"kubescape.io/compiled-from": "old", "kubescape.io/desired-hash": "sha256:old", "customer": "kept"}))
+			c := &Client{dynamicClient: dyn, kind: kind, res: res, ShadowObjects: map[string][]byte{}, Strategy: domain.CopyStrategy}
+			require.NoError(t, c.PutObject(ctx, domain.KindName{Kind: kind, Name: "sp", Namespace: "default"}, "", payload))
+			got, err := dyn.Resource(res).Namespace("default").Get(ctx, "sp", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.Object["metadata"].(map[string]any)["annotations"])
+			assert.Equal(t, "enforce", got.Object["spec"].(map[string]any)["mode"])
+		})
+	}
 }
