@@ -23,5 +23,8 @@ How a key is merged depends on the resource's strategy:
 A key the sender stops sending is not removed, in either strategy: the client cannot tell it from
 a key something in the cluster added.
 
-Tests: `Test_mergeMetadata` and `TestClient_PutObject_MetadataOnUpdate` in
-`adapters/incluster/v1/client_test.go`.
+When the update conflicts, the client reads the object again and merges the payload's own metadata
+into it, so a key only the cluster has keeps the value it has at the retry.
+
+Tests: `Test_mergeMetadata`, `TestClient_PutObject_MetadataOnUpdate` and
+`TestClient_PutObject_MetadataOnConflictRetry` in `adapters/incluster/v1/client_test.go`.

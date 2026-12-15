@@ -546,6 +546,9 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 	_, err = c.dynamicClient.Resource(c.res).Namespace(id.Namespace).Create(context.Background(), &obj, metav1.CreateOptions{})
 	switch {
 	case k8sErrors.IsAlreadyExists(err), k8sErrors.IsForbidden(err):
+		// the payload's own metadata: each attempt below replaces obj's metadata with the merged one, so a
+		// retry must merge from this copy, or it would write back the cluster-only values of an earlier read
+		payloadMetadata, _ := runtime.DeepCopyJSONValue(obj.Object["metadata"]).(map[string]any)
 		retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			// retrieve the latest version before attempting update
 			// RetryOnConflict uses exponential backoff to avoid exhausting the apiserver
@@ -555,7 +558,7 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 			}
 			// update the metadata: a copy-strategy object is owned by the sender, so its annotations and
 			// labels replace the cluster's values; a patch-strategy object keeps the cluster's values
-			mergeMetadata(result.Object["metadata"].(map[string]any), obj.Object["metadata"].(map[string]any), c.Strategy == domain.CopyStrategy)
+			mergeMetadata(result.Object["metadata"].(map[string]any), payloadMetadata, c.Strategy == domain.CopyStrategy)
 			if err := unstructured.SetNestedField(obj.Object, result.Object["metadata"], "metadata"); err != nil {
 				return fmt.Errorf("set nested field: %w", err)
 			}

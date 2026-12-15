@@ -2,6 +2,7 @@ package incluster
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -724,4 +725,40 @@ func TestClient_PutObject_MetadataOnUpdate(t *testing.T) {
 			assert.Equal(t, tt.wantLabels, got.GetLabels())
 		})
 	}
+}
+
+// TestClient_PutObject_MetadataOnConflictRetry: when the update conflicts, the retry merges the
+// payload's own metadata into the object it reads again. A key the payload does not carry must
+// keep the value the cluster has at the retry, not the one read before the conflict.
+func TestClient_PutObject_MetadataOnConflictRetry(t *testing.T) {
+	ctx := context.TODO()
+	id := domain.KindName{Kind: &domain.Kind{Version: "v1", Resource: "configmaps"}, Name: "cm", Namespace: "default"}
+	payload := []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"default",` +
+		`"annotations":{"example.io/hash":"new"},"labels":{"example.io/tier":"new"}},"data":{"test":"backend"}}`)
+	cm := clusterConfigMap("cluster")
+	cm.SetAnnotations(map[string]string{"example.io/hash": "old", "cluster.io/only": "old"})
+	cm.SetLabels(map[string]string{"example.io/tier": "old", "cluster.io/only": "old"})
+	c, dyn := newConfigMapClient(domain.CopyStrategy, cm)
+
+	// the first update loses to another writer that changed the keys only the cluster has
+	conflicted := false
+	dyn.PrependReactor("update", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if conflicted {
+			return false, nil, nil
+		}
+		conflicted = true
+		other := clusterConfigMap("cluster")
+		other.SetAnnotations(map[string]string{"example.io/hash": "old", "cluster.io/only": "newer"})
+		other.SetLabels(map[string]string{"example.io/tier": "old", "cluster.io/only": "newer"})
+		require.NoError(t, dyn.Tracker().Update(c.res, other, "default"))
+		return true, nil, k8sErrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "cm", fmt.Errorf("changed by another writer"))
+	})
+
+	require.NoError(t, c.PutObject(ctx, id, "", payload))
+	require.True(t, conflicted, "the first update should have conflicted")
+	got, err := dyn.Resource(c.res).Namespace("default").Get(ctx, "cm", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "backend", got.Object["data"].(map[string]any)["test"])
+	assert.Equal(t, map[string]string{"example.io/hash": "new", "cluster.io/only": "newer"}, got.GetAnnotations())
+	assert.Equal(t, map[string]string{"example.io/tier": "new", "cluster.io/only": "newer"}, got.GetLabels())
 }
