@@ -111,8 +111,8 @@ type TestKubernetesCluster struct {
 	storageclient *spdxv1beta1client.SpdxV1beta1Client
 
 	// objects
-	containerprofile            *v1beta1.ContainerProfile
-	containerprofileDesignators identifiers.PortalDesignator
+	seccompprofile            *v1beta1.SeccompProfile
+	seccompprofileDesignators identifiers.PortalDesignator
 	cm                          *corev1.ConfigMap
 	deploy                      *appsv1.Deployment
 	sa                          *corev1.ServiceAccount
@@ -162,30 +162,32 @@ func createK8sCluster(t *testing.T, cluster, account string) *TestKubernetesClus
 	})
 
 	var (
-		containerprofile = &v1beta1.ContainerProfile{
+		seccompprofile = &v1beta1.SeccompProfile{
 			TypeMeta: metav1.TypeMeta{
 				APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1",
-				Kind:       "ContainerProfile",
+				Kind:       "SeccompProfile",
 			},
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name,
 			},
-			// ContainerProfile has a flat, per-container spec (no Containers[] nesting).
-			Spec: v1beta1.ContainerProfileSpec{
-				Execs: []v1beta1.ExecCalls{
-					{Path: "/usr/sbin/nginx", Args: []string{"-g", "/usr/sbin/nginx", "daemon off;"}},
+			Spec: v1beta1.SeccompProfileSpec{
+				Containers: []v1beta1.SingleSeccompProfile{
+					{
+						Name: "nginx",
+						Path: "default/nginx.json",
+					},
 				},
 			},
 		}
-		containerprofileDesignators = identifiers.PortalDesignator{
+		seccompprofileDesignators = identifiers.PortalDesignator{
 			Attributes: map[string]string{
 				"apiVersion":   "spdx.softwarecomposition.kubescape.io/v1beta1",
 				"cluster":      cluster,
 				"customerGUID": account,
 				"namespace":    namespace,
-				"kind":         "ContainerProfile",
+				"kind":         "SeccompProfile",
 				"name":         name,
-				"syncKind":     "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles",
+				"syncKind":     "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles",
 			},
 		}
 		cm = &corev1.ConfigMap{
@@ -432,8 +434,8 @@ func createK8sCluster(t *testing.T, cluster, account string) *TestKubernetesClus
 		clusterConfig:               clusterConfig,
 		k3sC:                        k3sC,
 		k8sclient:                   k8sclient,
-		containerprofile:            containerprofile,
-		containerprofileDesignators: containerprofileDesignators,
+		seccompprofile:            seccompprofile,
+		seccompprofileDesignators: seccompprofileDesignators,
 		cm:                          cm,
 		deploy:                      deploy,
 		sa:                          sa,
@@ -508,14 +510,14 @@ func waitForStorage(t *testing.T, cluster *TestKubernetesCluster) {
 	cluster.storageclient = storageclient
 
 	err := backoff.RetryNotify(func() error {
-		_, err := storageclient.ContainerProfiles(namespace).Create(context.TODO(), cluster.containerprofile, metav1.CreateOptions{})
+		_, err := storageclient.SeccompProfiles(namespace).Create(context.TODO(), cluster.seccompprofile, metav1.CreateOptions{})
 		return err
 	}, backoff.WithMaxRetries(backoff.NewConstantBackOff(5*time.Second), 20), func(err error, d time.Duration) {
 		logger.L().Info("waiting for storage to be ready", helpers.Error(err), helpers.String("retry in", d.String()))
 	})
 	require.NoError(t, err)
 	// cleanup
-	err = storageclient.ContainerProfiles(namespace).Delete(context.TODO(), cluster.containerprofile.Name, metav1.DeleteOptions{})
+	err = storageclient.SeccompProfiles(namespace).Delete(context.TODO(), cluster.seccompprofile.Name, metav1.DeleteOptions{})
 	require.NoError(t, err)
 }
 
@@ -531,6 +533,16 @@ func createAndStartSynchronizerClient(t *testing.T, cluster *TestKubernetesClust
 	clientCfg.InCluster.IncludeNamespaces = []string{}
 	clientCfg.InCluster.Account = cluster.account
 	clientCfg.InCluster.ServerUrl = syncServer.serverUrl
+	// Watch seccompprofiles unconditionally: event-ingester-service diverts containerprofiles
+	// into workload aggregation (kubernetes_storage_resources, gated on helm version),
+	// whereas seccompprofiles exercises the kubescape/storage client and the generic
+	// kubernetes_resources/S3 sync, patch, delete, and reconciliation flow.
+	clientCfg.InCluster.Resources = append(clientCfg.InCluster.Resources, config.Resource{
+		Group:    "spdx.softwarecomposition.kubescape.io",
+		Version:  "v1beta1",
+		Resource: "seccompprofiles",
+		Strategy: "patch",
+	})
 	if watchDefaults {
 		clientCfg.InCluster.Resources = append(clientCfg.InCluster.Resources, config.Resource{
 			Group:    "",
@@ -672,8 +684,7 @@ func initIntegrationTest(t *testing.T) *Test {
 	pgRouter, pgRouterConfig := postgresRouter.NewSinglePostgresRouter(rdsCredentials)
 	pgRouter.SetConnector("default", ingesterPgClient)
 	ingesterConf.PostgresRouterConfig = pgRouterConfig
-	// run migrations - in CI, LOCAL_FILE_MIGRATION_PATH is set to a local clone of db-migrations,
-	// avoiding GitHub API rate limiting when 17 parallel test jobs run simultaneously.
+	// run migrations (embedded in postgres-connector)
 	if err = migration.DbMigrations(ingesterPgClient.GetClient(), migration.HotMigrationsTargetDbVersion); err != nil {
 		panic(fmt.Sprintf("failed to run migrations: %v", err))
 	}
@@ -777,13 +788,13 @@ func TestSynchronizer_TC01_InCluster(t *testing.T) {
 	require.NoError(t, err)
 	logger.L().SetWriter(logFile)
 	td := initIntegrationTest(t)
-	// add containerprofile to k8s
-	_, err = td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err = td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 
 	// check object in postgres
-	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
-	assert.Equal(t, td.clusters[0].containerprofileDesignators, objMetadata.Designators)
+	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
+	assert.Equal(t, td.clusters[0].seccompprofileDesignators, objMetadata.Designators)
 	// check object in s3
 	var objPath s3connector.S3ObjectPath
 	err = json.Unmarshal([]byte(objMetadata.ResourceObjectRef), &objPath)
@@ -792,16 +803,16 @@ func TestSynchronizer_TC01_InCluster(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotEmpty(t, b)
 	// compare object in s3 with object in k8s
-	k8sContainerProfile, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	k8sSeccompProfile, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	require.NoError(t, err)
 	// workaround for empty TypeMeta (from k3s?)
-	k8sContainerProfile.TypeMeta.Kind = "ContainerProfile"
-	k8sContainerProfile.TypeMeta.APIVersion = "spdx.softwarecomposition.kubescape.io/v1beta1"
-	var s3ContainerProfile v1beta1.ContainerProfile
-	err = json.Unmarshal(b, &s3ContainerProfile)
+	k8sSeccompProfile.TypeMeta.Kind = "SeccompProfile"
+	k8sSeccompProfile.TypeMeta.APIVersion = "spdx.softwarecomposition.kubescape.io/v1beta1"
+	var s3SeccompProfile v1beta1.SeccompProfile
+	err = json.Unmarshal(b, &s3SeccompProfile)
 	require.NoError(t, err)
-	storageutils.RemoveManagedFields(k8sContainerProfile)
-	k8sBytes, err := json.Marshal(k8sContainerProfile)
+	storageutils.RemoveManagedFields(k8sSeccompProfile)
+	k8sBytes, err := json.Marshal(k8sSeccompProfile)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(k8sBytes), string(b))
 	// check how many times the get object message was sent
@@ -848,23 +859,23 @@ func TestSynchronizer_TC01_Backend(t *testing.T) {
 // TestSynchronizer_TC02_InCluster: Delta synchronization of a single entity
 func TestSynchronizer_TC02_InCluster(t *testing.T) {
 	td := initIntegrationTest(t)
-	// add containerprofile to k8s
-	_, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 	checksumInPostgresBeforeModify := objMetadata.Checksum
 
 	time.Sleep(10 * time.Second)
-	// modify containerprofile in k8s
-	k8sContainerProfile, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	// modify seccompprofile in k8s
+	k8sSeccompProfile, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	require.NoError(t, err)
-	k8sContainerProfile.Spec.ImageTag = "nginx2"
-	_, err = td.clusters[0].storageclient.ContainerProfiles(namespace).Update(context.TODO(), k8sContainerProfile, metav1.UpdateOptions{})
+	k8sSeccompProfile.Spec.Containers[0].Name = "nginx2"
+	_, err = td.clusters[0].storageclient.SeccompProfiles(namespace).Update(context.TODO(), k8sSeccompProfile, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
-	// get object path from postgres, wait for checksum to change (we don't rely on resourceVersion because it's not implemented for ContainerProfile)
-	objMetadata = waitForObjectInPostgresWithDifferentChecksum(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name, checksumInPostgresBeforeModify)
+	// get object path from postgres, wait for checksum to change (we don't rely on resourceVersion because it's not implemented for SeccompProfile)
+	objMetadata = waitForObjectInPostgresWithDifferentChecksum(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name, checksumInPostgresBeforeModify)
 
 	var objPath s3connector.S3ObjectPath
 	err = json.Unmarshal([]byte(objMetadata.ResourceObjectRef), &objPath)
@@ -872,10 +883,10 @@ func TestSynchronizer_TC02_InCluster(t *testing.T) {
 	// check object in s3
 	b, err := td.processor.GetObjectFromS3(objPath)
 	assert.NoError(t, err)
-	var s3ContainerProfile v1beta1.ContainerProfile
-	err = json.Unmarshal(b, &s3ContainerProfile)
+	var s3SeccompProfile v1beta1.SeccompProfile
+	err = json.Unmarshal(b, &s3SeccompProfile)
 	require.NoError(t, err)
-	assert.Equal(t, "nginx2", s3ContainerProfile.Spec.ImageTag)
+	assert.Equal(t, "nginx2", s3SeccompProfile.Spec.Containers[0].Name)
 	// tear down
 	tearDown(td)
 }
@@ -955,19 +966,19 @@ func TestSynchronizer_TC03(t *testing.T) {
 // TestSynchronizer_TC04_InCluster: Deletion of a single entity
 func TestSynchronizer_TC04_InCluster(t *testing.T) {
 	td := initIntegrationTest(t)
-	// add containerprofile to k8s
-	_, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 	time.Sleep(10 * time.Second)
 	// check object in postgres
-	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 	assert.NotNil(t, objMetadata)
-	// delete containerprofile from k8s
-	err = td.clusters[0].storageclient.ContainerProfiles(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
+	// delete seccompprofile from k8s
+	err = td.clusters[0].storageclient.SeccompProfiles(namespace).Delete(context.TODO(), name, metav1.DeleteOptions{})
 	require.NoError(t, err)
 
 	// check object not in postgres
-	waitForObjectToBeDeletedInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	waitForObjectToBeDeletedInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 
 	// tear down
 	tearDown(td)
@@ -1017,7 +1028,7 @@ func TestSynchronizer_TC05_InCluster(t *testing.T) {
 	td := initIntegrationTest(t)
 
 	// add objects to k8s
-	_, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	_, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 	_, err = td.clusters[0].k8sclient.AppsV1().Deployments(namespace).Create(context.TODO(), td.clusters[0].deploy, metav1.CreateOptions{})
 	require.NoError(t, err)
@@ -1025,7 +1036,7 @@ func TestSynchronizer_TC05_InCluster(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(20 * time.Second)
 	// check objects in postgres
-	for _, kind := range []string{"spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", "apps/v1/deployments", "apps/v1/statefulsets"} {
+	for _, kind := range []string{"spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", "apps/v1/deployments", "apps/v1/statefulsets"} {
 		_ = waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, kind, namespace, name)
 	}
 	// check that pods in a non-kubescape namespace were not synchronized
@@ -1105,39 +1116,39 @@ func TestSynchronizer_TC05_Backend(t *testing.T) {
 // it is similar to TC-02_InCluster, but altering the reference object in client before generating a patch
 func TestSynchronizer_TC06(t *testing.T) {
 	td := initIntegrationTest(t)
-	// add containerprofile to k8s
-	_, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 	checksumInPostgresBeforeModify := objMetadata.Checksum
 
 	time.Sleep(20 * time.Second)
 	// prepare to alter shadow object in client
-	appClient, err := td.clusters[0].syncClientAdapter.GetClient(domain.KindName{Kind: domain.KindFromString(context.TODO(), "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles")})
+	appClient, err := td.clusters[0].syncClientAdapter.GetClient(domain.KindName{Kind: domain.KindFromString(context.TODO(), "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles")})
 	require.NoError(t, err)
-	// modify containerprofile in k8s
-	k8sContainerProfile, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	// modify seccompprofile in k8s
+	k8sSeccompProfile, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	require.NoError(t, err)
-	k8sContainerProfile.Spec.ImageTag = "nginx2"
-	// alter shadow object in client before updating k8s, the patch won't include the image change
-	appClient.(*incluster.Client).ShadowObjects["spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles/default/test"], err = json.Marshal(k8sContainerProfile)
+	k8sSeccompProfile.Spec.Containers[0].Name = "nginx2"
+	// alter shadow object in client before updating k8s, the patch won't include the name change
+	appClient.(*incluster.Client).ShadowObjects["spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles/default/test"], err = json.Marshal(k8sSeccompProfile)
 	require.NoError(t, err)
-	_, err = td.clusters[0].storageclient.ContainerProfiles(namespace).Update(context.TODO(), k8sContainerProfile, metav1.UpdateOptions{})
+	_, err = td.clusters[0].storageclient.SeccompProfiles(namespace).Update(context.TODO(), k8sSeccompProfile, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
-	// get object path from postgres, wait for checksum to change (we don't rely on resourceVersion because it's not implemented for ContainerProfile)
-	objMetadata = waitForObjectInPostgresWithDifferentChecksum(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name, checksumInPostgresBeforeModify)
+	// get object path from postgres, wait for checksum to change (we don't rely on resourceVersion because it's not implemented for SeccompProfile)
+	objMetadata = waitForObjectInPostgresWithDifferentChecksum(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name, checksumInPostgresBeforeModify)
 	var objPath s3connector.S3ObjectPath
 	err = json.Unmarshal([]byte(objMetadata.ResourceObjectRef), &objPath)
 	require.NoError(t, err)
 	// check object in s3
 	b, err := td.processor.GetObjectFromS3(objPath)
 	assert.NoError(t, err)
-	var s3ContainerProfile v1beta1.ContainerProfile
-	err = json.Unmarshal(b, &s3ContainerProfile)
+	var s3SeccompProfile v1beta1.SeccompProfile
+	err = json.Unmarshal(b, &s3SeccompProfile)
 	require.NoError(t, err)
-	assert.Equal(t, "nginx2", s3ContainerProfile.Spec.ImageTag)
+	assert.Equal(t, "nginx2", s3SeccompProfile.Spec.Containers[0].Name)
 	// tear down
 	tearDown(td)
 }
@@ -1146,11 +1157,11 @@ func TestSynchronizer_TC06(t *testing.T) {
 // it is similar to TC-02_InCluster, but altering the reference object in s3 before applying a patch
 func TestSynchronizer_TC07(t *testing.T) {
 	td := initIntegrationTest(t)
-	// add containerprofile to k8s
-	_, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 
 	var objPath s3connector.S3ObjectPath
 	err = json.Unmarshal([]byte(objMetadata.ResourceObjectRef), &objPath)
@@ -1158,20 +1169,20 @@ func TestSynchronizer_TC07(t *testing.T) {
 	// alter object in s3, the patched object won't match the checksum
 	_, err = td.s3.UpdateObject(objPath, strings.NewReader("{}"))
 	require.NoError(t, err)
-	// modify containerprofile in k8s
-	k8sContainerProfile, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	// modify seccompprofile in k8s
+	k8sSeccompProfile, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	require.NoError(t, err)
-	k8sContainerProfile.Spec.ImageTag = "nginx2"
-	_, err = td.clusters[0].storageclient.ContainerProfiles(namespace).Update(context.TODO(), k8sContainerProfile, metav1.UpdateOptions{})
+	k8sSeccompProfile.Spec.Containers[0].Name = "nginx2"
+	_, err = td.clusters[0].storageclient.SeccompProfiles(namespace).Update(context.TODO(), k8sSeccompProfile, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	time.Sleep(10 * time.Second)
 	// check object in s3
 	b, err := td.processor.GetObjectFromS3(objPath)
 	assert.NoError(t, err)
-	var s3ContainerProfile v1beta1.ContainerProfile
-	err = json.Unmarshal(b, &s3ContainerProfile)
+	var s3SeccompProfile v1beta1.SeccompProfile
+	err = json.Unmarshal(b, &s3SeccompProfile)
 	require.NoError(t, err)
-	assert.Equal(t, "nginx2", s3ContainerProfile.Spec.ImageTag)
+	assert.Equal(t, "nginx2", s3SeccompProfile.Spec.Containers[0].Name)
 	// tear down
 	tearDown(td)
 }
@@ -1185,12 +1196,12 @@ func TestSynchronizer_TC08(t *testing.T) {
 	err := dead.Close()
 	require.NoError(t, err)
 	*td.clusters[0].syncClient.Conn = dead
-	// add containerprofile to k8s
-	_, err = td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err = td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 	time.Sleep(20 * time.Second)
 	// check object in postgres
-	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 	assert.NotNil(t, objMetadata)
 	// tear down
 	tearDown(td)
@@ -1205,8 +1216,8 @@ func TestSynchronizer_TC09(t *testing.T) {
 	// stop pulsar
 	err := td.containers["pulsar"].Stop(td.ctx, nil)
 	require.NoError(t, err)
-	// add containerprofile to k8s
-	_, err = td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err = td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 	time.Sleep(10 * time.Second)
 	// restart pulsar
@@ -1234,7 +1245,7 @@ func TestSynchronizer_TC09(t *testing.T) {
 	// reconnect, retransmit the pending message, and allow the ingester to process it.
 	var objFound bool
 	err = backoff.RetryNotify(func() error {
-		_, objFound, err = td.processor.GetObjectFromPostgres(td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+		_, objFound, err = td.processor.GetObjectFromPostgres(td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 		if err != nil {
 			return err
 		}
@@ -1243,7 +1254,7 @@ func TestSynchronizer_TC09(t *testing.T) {
 		}
 		return nil
 	}, backoff.WithMaxRetries(backoff.NewConstantBackOff(3*time.Second), 20), func(err error, d time.Duration) {
-		logger.L().Info("waiting for containerprofile in postgres", helpers.Error(err), helpers.String("retry in", d.String()))
+		logger.L().Info("waiting for seccompprofile in postgres", helpers.Error(err), helpers.String("retry in", d.String()))
 	})
 	assert.NoError(t, err)
 	assert.True(t, objFound)
@@ -1259,8 +1270,8 @@ func TestSynchronizer_TC10(t *testing.T) {
 	// stop postgres
 	err := td.containers["postgres"].Stop(td.ctx, nil)
 	require.NoError(t, err)
-	// add containerprofile to k8s
-	_, err = td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err = td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 	time.Sleep(10 * time.Second)
 	// restart postgres
@@ -1269,7 +1280,7 @@ func TestSynchronizer_TC10(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(10 * time.Second)
 	// check object in postgres
-	_, objFound, err := td.processor.GetObjectFromPostgres(td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	_, objFound, err := td.processor.GetObjectFromPostgres(td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 	assert.NoError(t, err)
 	assert.True(t, objFound)
 	// tear down
@@ -1283,15 +1294,15 @@ func TestSynchronizer_TC11(t *testing.T) {
 	td := initIntegrationTest(t)
 	// disable S3Mock
 	td.s3.SetReturnError(true)
-	// add containerprofile to k8s
-	_, err := td.clusters[0].storageclient.ContainerProfiles(namespace).Create(context.TODO(), td.clusters[0].containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	_, err := td.clusters[0].storageclient.SeccompProfiles(namespace).Create(context.TODO(), td.clusters[0].seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 	time.Sleep(10 * time.Second)
 	// re-enable S3Mock
 	td.s3.SetReturnError(false)
 
 	// check object in postgres
-	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles", namespace, name)
+	objMetadata := waitForObjectInPostgres(t, td, td.clusters[0].account, td.clusters[0].cluster, "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles", namespace, name)
 	require.NotNil(t, objMetadata)
 
 	// tear down
@@ -1299,7 +1310,7 @@ func TestSynchronizer_TC11(t *testing.T) {
 }
 
 // TestSynchronizer_TC12: Reconciliation flow
-// we have one application profile in k8s cluster, then, we delete this resource from postgres and create a dummy resource to postgres,
+// we have one seccompprofile in k8s cluster, then, we delete this resource from postgres and create a dummy resource to postgres,
 // a reconciliation message is produced by the ingester with the two resources (one that exists in k8s with a different resource version and one that does not exist in k8s)
 // we expect to see the resource that exists in k8s to be back in postgres and the resource that does not exist in k8s to be deleted from postgres
 func TestSynchronizer_TC12(t *testing.T) {
@@ -1308,10 +1319,10 @@ func TestSynchronizer_TC12(t *testing.T) {
 	cluster := td.clusters[0]
 	clusterName := cluster.cluster
 	account := cluster.account
-	kind := "spdx.softwarecomposition.kubescape.io/v1beta1/containerprofiles"
+	kind := "spdx.softwarecomposition.kubescape.io/v1beta1/seccompprofiles"
 
-	// add containerprofile to k8s
-	createdContainerProfileObj, err := cluster.storageclient.ContainerProfiles(namespace).Create(context.TODO(), cluster.containerprofile, metav1.CreateOptions{})
+	// add seccompprofile to k8s
+	createdSeccompProfileObj, err := cluster.storageclient.SeccompProfiles(namespace).Create(context.TODO(), cluster.seccompprofile, metav1.CreateOptions{})
 	require.NoError(t, err)
 
 	// wait for the object to be created in postgres
@@ -1319,7 +1330,7 @@ func TestSynchronizer_TC12(t *testing.T) {
 
 	// create a new dummy object directly in postgres (which does not exist in k8s) and confirm it is there
 	toBeDeletedName := name + "test"
-	b, err := json.Marshal(createdContainerProfileObj)
+	b, err := json.Marshal(createdSeccompProfileObj)
 	require.NoError(t, err)
 	_, err = td.processor.Store(context.Background(), account, clusterName, kind, namespace, toBeDeletedName, b, nil)
 	assert.NoError(t, err)
