@@ -553,8 +553,9 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 			if getErr != nil {
 				return getErr
 			}
-			// update the metadata
-			mergeMetadata(result.Object["metadata"].(map[string]any), obj.Object["metadata"].(map[string]any))
+			// update the metadata: a copy-strategy object is owned by the sender, so its annotations and
+			// labels replace the cluster's values; a patch-strategy object keeps the cluster's values
+			mergeMetadata(result.Object["metadata"].(map[string]any), obj.Object["metadata"].(map[string]any), c.Strategy == domain.CopyStrategy)
 			if err := unstructured.SetNestedField(obj.Object, result.Object["metadata"], "metadata"); err != nil {
 				return fmt.Errorf("set nested field: %w", err)
 			}
@@ -573,14 +574,16 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 	return nil
 }
 
-func mergeMetadata(existing, new map[string]any) {
-	// merge annotations and labels
+// mergeMetadata merges the annotations and labels of new into existing. A key only one side
+// has is kept. For a key both have, existing wins unless overwrite is set: the cluster's copy
+// of a patched object can be newer than the sender's (deployment.kubernetes.io/revision),
+// while a copied object is the sender's to describe.
+func mergeMetadata(existing, new map[string]any, overwrite bool) {
 	for _, field := range []string{"annotations", "labels"} {
 		if existingValues, ok := existing[field].(map[string]any); ok {
 			if newValues, ok := new[field].(map[string]any); ok {
 				for k, v := range newValues {
-					// don't override existing values
-					if _, ok := existingValues[k]; ok {
+					if _, ok := existingValues[k]; ok && !overwrite {
 						continue
 					}
 					existingValues[k] = v

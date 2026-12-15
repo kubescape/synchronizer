@@ -422,21 +422,33 @@ func Test_mergeMetadata(t *testing.T) {
 		new      map[string]any
 	}
 	tests := []struct {
-		name string
-		args args
+		name      string
+		args      args
+		overwrite bool
+		want      map[string]any
 	}{
 		{
-			name: "test merge metadata",
+			name: "existing values are kept",
 			args: args{
 				existing: existingUnstructured["metadata"].(map[string]any),
 				new:      newUnstructured["metadata"].(map[string]any),
 			},
+			want: map[string]any{"action-guid": "4e4f9032-d03f-459f-b280-17125c50f88b", "deployment.kubernetes.io/revision": "2"},
+		},
+		{
+			name: "overwrite takes the new values",
+			args: args{
+				existing: existingUnstructured["metadata"].(map[string]any),
+				new:      newUnstructured["metadata"].(map[string]any),
+			},
+			overwrite: true,
+			want:      map[string]any{"action-guid": "4e4f9032-d03f-459f-b280-17125c50f88b", "deployment.kubernetes.io/revision": "1"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mergeMetadata(tt.args.existing, tt.args.new)
-			assert.EqualValues(t, map[string]any{"action-guid": "4e4f9032-d03f-459f-b280-17125c50f88b", "deployment.kubernetes.io/revision": "2"}, tt.args.existing["annotations"])
+			mergeMetadata(tt.args.existing, tt.args.new, tt.overwrite)
+			assert.EqualValues(t, tt.want, tt.args.existing["annotations"])
 		})
 	}
 }
@@ -664,4 +676,52 @@ func TestClient_PatchObject_AppliedToExistingObject(t *testing.T) {
 	got, err := dyn.Resource(c.res).Namespace("default").Get(ctx, "cm", metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "backend", got.Object["data"].(map[string]any)["test"])
+}
+
+// TestClient_PutObject_MetadataOnUpdate: an update of a copy-strategy object takes the
+// values of the annotations and labels the payload carries, since the sender owns the whole
+// object. A patch-strategy object keeps the cluster's values, as the payload is built from a
+// copy that can be older than the cluster's (deployment.kubernetes.io/revision). Both keep
+// the keys only the cluster has.
+func TestClient_PutObject_MetadataOnUpdate(t *testing.T) {
+	ctx := context.TODO()
+	id := domain.KindName{Kind: &domain.Kind{Version: "v1", Resource: "configmaps"}, Name: "cm", Namespace: "default"}
+	payload := []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"default",` +
+		`"annotations":{"example.io/hash":"new","example.io/added":"yes"},"labels":{"example.io/tier":"new"}},"data":{"test":"backend"}}`)
+	cluster := func() *unstructured.Unstructured {
+		cm := clusterConfigMap("cluster")
+		cm.SetAnnotations(map[string]string{"example.io/hash": "old", "cluster.io/only": "keep"})
+		cm.SetLabels(map[string]string{"example.io/tier": "old", "cluster.io/only": "keep"})
+		return cm
+	}
+	tests := []struct {
+		name            string
+		strategy        domain.Strategy
+		wantAnnotations map[string]string
+		wantLabels      map[string]string
+	}{
+		{
+			name:            "copy strategy takes the payload's values",
+			strategy:        domain.CopyStrategy,
+			wantAnnotations: map[string]string{"example.io/hash": "new", "example.io/added": "yes", "cluster.io/only": "keep"},
+			wantLabels:      map[string]string{"example.io/tier": "new", "cluster.io/only": "keep"},
+		},
+		{
+			name:            "patch strategy keeps the cluster's values",
+			strategy:        domain.PatchStrategy,
+			wantAnnotations: map[string]string{"example.io/hash": "old", "example.io/added": "yes", "cluster.io/only": "keep"},
+			wantLabels:      map[string]string{"example.io/tier": "old", "cluster.io/only": "keep"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, dyn := newConfigMapClient(tt.strategy, cluster())
+			require.NoError(t, c.PutObject(ctx, id, "", payload))
+			got, err := dyn.Resource(c.res).Namespace("default").Get(ctx, "cm", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, "backend", got.Object["data"].(map[string]any)["test"])
+			assert.Equal(t, tt.wantAnnotations, got.GetAnnotations())
+			assert.Equal(t, tt.wantLabels, got.GetLabels())
+		})
+	}
 }
