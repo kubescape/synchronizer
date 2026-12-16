@@ -158,17 +158,11 @@ jobs:
       - name: Print Go version
         run: go version
 
-      - name: Checkout db-migrations
-        env:
-          DB_MIGRATIONS_GH_USER: ${{ secrets.DB_MIGRATIONS_GH_USER }}
-          DB_MIGRATIONS_GH_TOKEN: ${{ secrets.DB_MIGRATIONS_GH_TOKEN }}
-        run: |
-          git clone --depth=1 "https://${DB_MIGRATIONS_GH_USER}:${DB_MIGRATIONS_GH_TOKEN}@github.com/armosec/db-migrations.git" /tmp/db-migrations
-          echo "LOCAL_FILE_MIGRATION_PATH=/tmp/db-migrations/postgres/hot_migrations" >> $GITHUB_ENV
-
       - name: Run test
         env:
           INGESTERS_READ_TOKEN: ${{ secrets.INGESTERS_READ_TOKEN }}
+          GIT_LFS_SKIP_SMUDGE: "1"
+          GOPRIVATE: github.com/armosec/*
         run: |
           echo "machine github.com login git password ${INGESTERS_READ_TOKEN}" > ~/.netrc
           cd tests && go test -v ./... -run ${{ matrix.test }} --timeout=40m --tags=integration
