@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goradd/maps"
@@ -35,6 +36,7 @@ type Adapter struct {
 
 	pendingReconciliations       map[string]*pendingReconciliation // <connection string> -> pending request, guarded by connMapMutex
 	reconcileAfterConnectSeconds int
+	spreadRunActive              atomic.Bool // a spread periodic run is still sending, see runReconciliationTask
 }
 
 func NewBackendAdapter(mainContext context.Context, messageProducer messaging.MessageProducer, cfg config.Backend) *Adapter {

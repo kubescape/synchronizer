@@ -120,8 +120,12 @@ Which clusters a run covers is decided at its start, by
 replaced before its offset is skipped for that run. The offsets are kept in
 memory: a server that stops during a run does not send the remaining requests.
 Its clusters reconnect, and get a request from `reconcileAfterConnectSeconds`
-when that option is set. Keep `spreadSeconds` shorter than the interval between
-runs; a longer value makes runs overlap.
+when that option is set. A server that is shutting down sends nothing more.
+
+Only one spread run is pending at a time. A run that is due while the previous
+one is still sending is skipped with a warning, so runs never stack up. Keep
+`spreadSeconds` shorter than the interval between runs; a longer value skips
+runs.
 
 The request after connecting is never spread.
 

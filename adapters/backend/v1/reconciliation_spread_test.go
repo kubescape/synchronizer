@@ -237,28 +237,153 @@ func TestReconciliationPeriodicTaskSpreadSkipsClosedConnections(t *testing.T) {
 	}
 }
 
+// clusterWithOffset returns the first "cluster-<n>" of account whose offset in a
+// spread of spreadSeconds is in [from, to).
+func clusterWithOffset(account string, spreadSeconds int, from, to time.Duration) string {
+	for i := 0; ; i++ {
+		cluster := fmt.Sprintf("cluster-%d", i)
+		if offset := reconciliationSpreadOffset(account, cluster, time.Duration(spreadSeconds)*time.Second); offset >= from && offset < to {
+			return cluster
+		}
+	}
+}
+
 func TestReconciliationPeriodicTaskSpreadStopsOnShutdown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		mainCtx, cancel := context.WithCancel(context.Background())
-		producer := &reconciliationProducer{}
-		adapter := NewBackendAdapter(mainCtx, producer, config.Backend{
-			ReconciliationTask: &config.ReconciliationTaskConfig{
-				TaskIntervalSeconds: 3600, IntervalFromConnectionSeconds: 30, SendBatch: true, SpreadSeconds: 1800,
-			},
+	const (
+		interval      = time.Hour
+		spreadSeconds = 1800
+	)
+	tests := []struct {
+		name      string
+		sendBatch bool
+	}{
+		{name: "batch", sendBatch: true},
+		{name: "single"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mainCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				producer := &reconciliationProducer{}
+				adapter := NewBackendAdapter(mainCtx, producer, config.Backend{
+					ReconciliationTask: &config.ReconciliationTaskConfig{
+						TaskIntervalSeconds: int(interval / time.Second), IntervalFromConnectionSeconds: 30,
+						SendBatch: tt.sendBatch, SpreadSeconds: spreadSeconds,
+					},
+				})
+				// "early" is sent before the shutdown, which proves the run started;
+				// "late" is still pending when the server shuts down
+				early := clusterWithOffset("account", spreadSeconds, 0, time.Minute)
+				late := clusterWithOffset("account", spreadSeconds, 10*time.Minute, 30*time.Minute)
+				for _, cluster := range []string{early, late} {
+					ctx := spreadClientContext("account", cluster)
+					defer adapter.Stop(ctx)
+					adapter.RegisterCallbacks(ctx, domain.Callbacks{})
+					require.NoError(t, adapter.Start(ctx))
+				}
+
+				time.Sleep(interval + 5*time.Minute)
+				synctest.Wait()
+				require.Len(t, requestTimes(t, producer)["account/"+early], 1, "the run is in progress")
+				require.True(t, adapter.spreadRunActive.Load())
+				cancel()
+				synctest.Wait()
+				assert.False(t, adapter.spreadRunActive.Load(), "the run ends at shutdown, not at its next offset")
+				time.Sleep(spreadSeconds * time.Second)
+				synctest.Wait()
+
+				got := requestTimes(t, producer)
+				assert.Empty(t, got["account/"+late], "nothing is sent after shutdown")
+				assert.Len(t, got["account/"+early], 1)
+			})
 		})
-		for i := range 20 {
-			ctx := spreadClientContext("account", fmt.Sprintf("cluster-%d", i))
+	}
+}
+
+// A send that waits for the connection lock while the server shuts down must not
+// send once it gets the lock.
+func TestSendReconciliationRequestsAfterCancel(t *testing.T) {
+	tests := []struct {
+		name      string
+		sendBatch bool
+		cancel    bool
+		want      int
+	}{
+		{name: "batch", sendBatch: true, want: 1},
+		{name: "single", want: 1},
+		{name: "batch, cancelled while waiting for the lock", sendBatch: true, cancel: true},
+		{name: "single, cancelled while waiting for the lock", cancel: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mainCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			producer := &reconciliationProducer{}
+			adapter := NewBackendAdapter(mainCtx, producer, config.Backend{})
+			ctx := spreadClientContext("account", "cluster")
 			defer adapter.Stop(ctx)
 			adapter.RegisterCallbacks(ctx, domain.Callbacks{})
 			require.NoError(t, adapter.Start(ctx))
-		}
-		time.Sleep(time.Hour - time.Second)
+
+			adapter.connMapMutex.RLock()
+			id, ok := adapter.connectionMap["account/cluster"]
+			require.True(t, ok)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				adapter.sendReconciliationRequests(mainCtx, &config.ReconciliationTaskConfig{SendBatch: tt.sendBatch},
+					[]reconciliationTarget{{id: id}})
+			}()
+			// The send cannot take the lock until it is released below, so a
+			// cancellation here always comes before it gets the lock.
+			if tt.cancel {
+				cancel()
+			}
+			adapter.connMapMutex.RUnlock()
+			<-done
+
+			assert.Len(t, producer.requests(), tt.want)
+		})
+	}
+}
+
+// Only one spread run is pending at a time: a tick that comes while the
+// previous run is still sending is skipped instead of starting a second run.
+func TestReconciliationPeriodicTaskSpreadSkipsOverlappingRun(t *testing.T) {
+	const (
+		interval      = time.Minute
+		spreadSeconds = 1800 // longer than the interval
+	)
+	synctest.Test(t, func(t *testing.T) {
+		mainCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		producer := &reconciliationProducer{}
+		adapter := NewBackendAdapter(mainCtx, producer, config.Backend{
+			ReconciliationTask: &config.ReconciliationTaskConfig{
+				TaskIntervalSeconds: int(interval / time.Second), IntervalFromConnectionSeconds: 30,
+				SendBatch: true, SpreadSeconds: spreadSeconds,
+			},
+		})
+		// a single cluster: a run lasts until its offset
+		cluster := clusterWithOffset("account", spreadSeconds, 10*time.Minute, 20*time.Minute)
+		offset := reconciliationSpreadOffset("account", cluster, spreadSeconds*time.Second)
+		ctx := spreadClientContext("account", cluster)
+		defer adapter.Stop(ctx)
+		adapter.RegisterCallbacks(ctx, domain.Callbacks{})
+		require.NoError(t, adapter.Start(ctx))
+
+		// the first run starts at the first tick and sends at its offset; the
+		// ticks before that are skipped. Two more ticks pass after it.
+		time.Sleep(interval + offset + 2*interval + time.Second)
 		synctest.Wait()
-		cancel()
-		// synctest fails the test if the run's goroutine outlives the bubble
-		time.Sleep(2 * time.Hour)
+		got := requestTimes(t, producer)["account/"+cluster]
+		require.Len(t, got, 1, "the ticks during the run did not start runs of their own")
+
+		// a tick after the run ended starts the next run
+		time.Sleep(offset + interval)
 		synctest.Wait()
-		assert.Empty(t, producer.requests())
+		assert.Len(t, requestTimes(t, producer)["account/"+cluster], 2)
 	})
 }
 
