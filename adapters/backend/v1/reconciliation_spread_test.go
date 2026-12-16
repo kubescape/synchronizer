@@ -141,7 +141,7 @@ func TestReconciliationPeriodicTaskSpread(t *testing.T) {
 				for i := range clusters {
 					account, cluster := fmt.Sprintf("account-%d", i%3), fmt.Sprintf("cluster-%d", i)
 					ctx := spreadClientContext(account, cluster)
-					defer adapter.Stop(ctx)
+					defer func() { _ = adapter.Stop(ctx) }()
 					adapter.RegisterCallbacks(ctx, domain.Callbacks{})
 					require.NoError(t, adapter.Start(ctx))
 					at := startedAt.Add(interval + reconciliationSpreadOffset(account, cluster, spread))
@@ -221,7 +221,7 @@ func TestReconciliationPeriodicTaskSpreadSkipsClosedConnections(t *testing.T) {
 					adapter.RegisterCallbacks(ctx, domain.Callbacks{})
 					require.NoError(t, adapter.Start(ctx))
 				}
-				defer adapter.Stop(earlyCtx)
+				defer func() { _ = adapter.Stop(earlyCtx) }()
 
 				time.Sleep(interval + 5*time.Minute)
 				synctest.Wait()
@@ -278,7 +278,7 @@ func TestReconciliationPeriodicTaskSpreadStopsOnShutdown(t *testing.T) {
 				late := clusterWithOffset("account", spreadSeconds, 10*time.Minute, 30*time.Minute)
 				for _, cluster := range []string{early, late} {
 					ctx := spreadClientContext("account", cluster)
-					defer adapter.Stop(ctx)
+					defer func() { _ = adapter.Stop(ctx) }()
 					adapter.RegisterCallbacks(ctx, domain.Callbacks{})
 					require.NoError(t, adapter.Start(ctx))
 				}
@@ -322,7 +322,7 @@ func TestSendReconciliationRequestsAfterCancel(t *testing.T) {
 			producer := &reconciliationProducer{}
 			adapter := NewBackendAdapter(mainCtx, producer, config.Backend{})
 			ctx := spreadClientContext("account", "cluster")
-			defer adapter.Stop(ctx)
+			defer func() { _ = adapter.Stop(ctx) }()
 			adapter.RegisterCallbacks(ctx, domain.Callbacks{})
 			require.NoError(t, adapter.Start(ctx))
 
@@ -369,7 +369,7 @@ func TestReconciliationPeriodicTaskSpreadSkipsOverlappingRun(t *testing.T) {
 		cluster := clusterWithOffset("account", spreadSeconds, 10*time.Minute, 20*time.Minute)
 		offset := reconciliationSpreadOffset("account", cluster, spreadSeconds*time.Second)
 		ctx := spreadClientContext("account", cluster)
-		defer adapter.Stop(ctx)
+		defer func() { _ = adapter.Stop(ctx) }()
 		adapter.RegisterCallbacks(ctx, domain.Callbacks{})
 		require.NoError(t, adapter.Start(ctx))
 
@@ -409,7 +409,7 @@ func TestReconciliationAfterConnectIsNotSpread(t *testing.T) {
 		}
 		ctx := spreadClientContext("account", cluster)
 		startedAt := time.Now()
-		defer adapter.Stop(ctx)
+		defer func() { _ = adapter.Stop(ctx) }()
 		adapter.RegisterCallbacks(ctx, domain.Callbacks{})
 		require.NoError(t, adapter.Start(ctx))
 		time.Sleep(13 * time.Second)
