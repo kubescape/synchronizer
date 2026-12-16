@@ -270,6 +270,11 @@ func (a *Adapter) publishReconciliationBatch(mainCtx context.Context, requests [
 		logger.L().Error("marshal reconciliation batch message", helpers.Error(err))
 		return
 	}
+	// encoding a large batch takes time: skip the publish if the run was
+	// cancelled meanwhile
+	if mainCtx.Err() != nil {
+		return
+	}
 	if err := a.producer.ProduceMessageWithoutIdentifier(mainCtx, messaging.MsgPropEventValueReconciliationRequestMessageBatch, msg); err != nil {
 		logger.L().Error("failed to send reconciliation batch request message", helpers.String("error", err.Error()))
 		return
