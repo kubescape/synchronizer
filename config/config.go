@@ -161,6 +161,9 @@ type ReconciliationTaskConfig struct {
 	TaskIntervalSeconds           int    `mapstructure:"taskIntervalSeconds"`
 	IntervalFromConnectionSeconds int    `mapstructure:"intervalFromConnectionSeconds"`
 	SendBatch                     bool   `mapstructure:"sendBatch"` // if true, a single message will be sent for all connected clients
+	// Positive spreads the requests of one periodic run over this many seconds, each
+	// cluster at a stable offset. Zero or negative sends them all at once.
+	SpreadSeconds int `mapstructure:"spreadSeconds"`
 	// Positive enables a one-off request after connecting, with up to 20% additional jitter.
 	ReconcileAfterConnectSeconds int `mapstructure:"reconcileAfterConnectSeconds"`
 }

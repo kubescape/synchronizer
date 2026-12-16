@@ -85,6 +85,45 @@ backend-to-cluster commands. Cancellation prevents a pending send attempt; it
 cannot retract a request already enqueued to the message broker or guarantee that
 downstream reconciliation completes.
 
+## Spreading the periodic reconciliation
+
+A periodic run (`taskIntervalSeconds` or `cronSchedule`) requests reconciliation
+for every connected cluster at the same moment, and the clusters then answer
+together. To spread a run over a window, set
+`backend.reconciliationTaskConfig.spreadSeconds`:
+
+```json
+{
+  "backend": {
+    "reconciliationTaskConfig": {
+      "cronSchedule": "0 3 * * *",
+      "intervalFromConnectionSeconds": 600,
+      "sendBatch": true,
+      "spreadSeconds": 1800
+    }
+  }
+}
+```
+
+Each cluster's request is sent at a fixed offset after the start of the run,
+between zero and `spreadSeconds`, in whole seconds. The offset is a hash of the
+account and cluster names, so a cluster keeps the same offset in every run and
+on every server replica, and the time between two of its runs does not change.
+With `sendBatch`, clusters that share an offset go out in one batch message, so
+a run sends several small batches instead of one. Omitting the option, or
+setting it to zero or a negative value, sends all requests at the start of the
+run, as before.
+
+Which clusters a run covers is decided at its start, by
+`intervalFromConnectionSeconds`. A cluster whose connection closes or is
+replaced before its offset is skipped for that run. The offsets are kept in
+memory: a server that stops during a run does not send the remaining requests.
+Its clusters reconnect, and get a request from `reconcileAfterConnectSeconds`
+when that option is set. Keep `spreadSeconds` shorter than the interval between
+runs; a longer value makes runs overlap.
+
+The request after connecting is never spread.
+
 ## Client reconnect
 
 The in-cluster client uses one WebSocket connection for both directions. When a

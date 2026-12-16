@@ -341,6 +341,7 @@ func (b *Adapter) Batch(ctx context.Context, kind domain.Kind, batchType domain.
 // every configurable minutes (interval). If interval is 0 (not set), the task is disabled.
 // when cron schedule is set, the task will be executed according to the cron schedule.
 // intervalFromConnection is the minimum interval time in minutes from the connection time that the reconciliation task will be sent.
+// when spreadSeconds is set, the requests of one run are spread over that window, see runReconciliationTask.
 func (a *Adapter) startReconciliationPeriodicTask(mainCtx context.Context, cfg *config.ReconciliationTaskConfig) {
 	if cfg == nil || (cfg.TaskIntervalSeconds == 0 && cfg.CronSchedule == "") || cfg.IntervalFromConnectionSeconds == 0 {
 		logger.L().Warning("reconciliation task is disabled (intervals are not set)")
@@ -372,70 +373,7 @@ func (a *Adapter) startReconciliationPeriodicTask(mainCtx context.Context, cfg *
 				ticker.Stop()
 				return
 			case <-ticker.Chan():
-				var batch messaging.ReconciliationRequestMessageBatch
-				if cfg.SendBatch {
-					batch = messaging.ReconciliationRequestMessageBatch{
-						MsgId:    utils.NewMsgId(),
-						Requests: []messaging.ReconciliationRequestMessage{},
-					}
-				}
-
-				a.connMapMutex.Lock()
-				logger.L().Info("running reconciliation task for connected clients", helpers.Int("clients", a.clientsMap.Len()))
-				for connId, clientId := range a.connectionMap {
-					if time.Since(clientId.ConnectionTime) < time.Duration(cfg.IntervalFromConnectionSeconds)*time.Second {
-						logger.L().Info("skipping reconciliation request for client because it was connected recently", helpers.Interface("clientId", clientId.String()))
-						continue
-					}
-
-					client, ok := a.clientsMap.Load(connId)
-					if !ok {
-						logger.L().Error("expected to find client for reconciliation in clients map", helpers.String("clientId", clientId.String()))
-						continue
-					}
-
-					if !utils.IsBatchMessageSupported(clientId.SyncVersion) {
-						logger.L().Info("skipping reconciliation request for client because it does not support batch messages",
-							helpers.String("version", clientId.SyncVersion),
-							helpers.Interface("clientId", clientId.String()))
-						continue
-					}
-
-					clientCtx := utils.ContextFromIdentifiers(mainCtx, clientId)
-					if cfg.SendBatch {
-						// add the reconciliation request message to the batch
-						batch.Requests = append(batch.Requests, messaging.ReconciliationRequestMessage{
-							Cluster:         clientId.Cluster,
-							Account:         clientId.Account,
-							ServerInitiated: true,
-						})
-					} else {
-						err := client.SendReconciliationRequestMessage(clientCtx)
-						if err != nil {
-							logger.L().Error("failed to send reconciliation request message", helpers.String("error", err.Error()))
-						} else {
-							logger.L().Info("sent reconciliation request message", helpers.Interface("clientId", clientId))
-						}
-					}
-				}
-				a.connMapMutex.Unlock()
-
-				// send the batch message if configured
-				// if the batch is empty, we don't send it
-				if cfg.SendBatch && len(batch.Requests) > 0 {
-					msg, err := json.Marshal(batch)
-					if err != nil {
-						logger.L().Error("marshal reconciliation batch message: %w", helpers.Error(err))
-						continue
-					}
-					err = a.producer.ProduceMessageWithoutIdentifier(mainCtx, messaging.MsgPropEventValueReconciliationRequestMessageBatch, msg)
-					if err != nil {
-						logger.L().Error("failed to send reconciliation batch request message", helpers.String("error", err.Error()))
-					} else {
-						logger.L().Info("sent reconciliation batch request message", helpers.Int("batchSize", len(batch.Requests)))
-					}
-
-				}
+				a.runReconciliationTask(mainCtx, cfg)
 			}
 		}
 	}()
