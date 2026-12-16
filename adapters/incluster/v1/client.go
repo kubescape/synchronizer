@@ -154,21 +154,10 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 	logger.L().Info("starting incluster client", helpers.String("resource", c.res.Resource))
 	watchOpts := metav1.ListOptions{}
-	// for our storage, we need to list all resources and get them one by one
-	// as list returns objects with empty spec
-	// and watch does not return existing objects
+	// our storage cannot resume a watch from a resourceVersion, so every watch starts
+	// with the objects it holds instead; see storageWatchOptions
 	if c.res.Group == kubescapeCustomResourceGroup {
-		if err := backoff.RetryNotify(func() error {
-			var err error
-			watchOpts.ResourceVersion, err = c.getExistingStorageObjects(ctx)
-			return err
-		}, utils.NewBackOff(true), func(err error, d time.Duration) {
-			logger.L().Ctx(ctx).Warning("get existing storage objects", helpers.Error(err),
-				helpers.String("resource", c.res.Resource),
-				helpers.String("retry in", d.String()))
-		}); err != nil {
-			return fmt.Errorf("giving up get existing storage objects: %w", err)
-		}
+		watchOpts = storageWatchOptions()
 	}
 	// begin watch
 	eventQueue := utils.NewCooldownQueue()
@@ -248,17 +237,42 @@ func (c *Client) Stop(_ context.Context) error {
 func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, eventQueue *utils.CooldownQueue) {
 	exitFatal := true
 	b := utils.NewBackOff(true)
+	replay := newReplayTracker()
+	listFirst := false
 	if err := backoff.RetryNotify(func() error {
+		if listFirst {
+			// for our storage, we need to list all resources and get them one by one
+			// as list returns objects with empty spec
+			// and a plain watch does not return existing objects
+			rv, err := c.getExistingStorageObjects(ctx)
+			if err != nil {
+				return fmt.Errorf("get existing storage objects: %w", err)
+			}
+			watchOpts.ResourceVersion = rv
+			listFirst = false
+		}
 		watcher, err := c.chooseWatcher(watchOpts)
 		if err != nil {
 			if k8sErrors.ReasonForError(err) == metav1.StatusReasonNotFound {
 				exitFatal = false
 				return backoff.Permanent(err)
 			}
+			if isWatchList(watchOpts) && watchListRefused(err) {
+				// a storage that cannot replay its objects on a watch: list them, then
+				// watch from where the list ended, as before watch lists
+				watchOpts = metav1.ListOptions{}
+				listFirst = true
+				b.Reset()
+				return fmt.Errorf("watch list refused, falling back to list and watch: %w", err)
+			}
 			dropGoneVersion(&watchOpts, err)
 			return fmt.Errorf("client resource: %w", err)
 		}
 		logger.L().Info("starting watch", helpers.String("resource", c.res.Resource))
+		watchList := isWatchList(watchOpts)
+		if watchList {
+			replay.start()
+		}
 		delivered := false
 		for {
 			event, chanActive := <-watcher.ResultChan()
@@ -281,7 +295,15 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 				return fmt.Errorf("watch error: %s", event.Object)
 			}
 			delivered = true
-			eventQueue.Enqueue(event)
+			if !watchList {
+				if event.Type != watch.Bookmark {
+					eventQueue.Enqueue(event)
+				}
+				continue
+			}
+			for _, e := range replay.observe(event) {
+				eventQueue.Enqueue(e)
+			}
 		}
 	}, b, func(err error, d time.Duration) {
 		if !errors.Is(err, errWatchClosed) {
@@ -304,7 +326,12 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 // says that version is gone. An error event carries a Status, not an object, and its
 // empty version is not a place to resume: taking it restarted the watch from scratch
 // after any error and replayed every object.
+//
+// A watch list has nothing to resume from: it starts from the current state every time.
 func resumeFrom(opts *metav1.ListOptions, event watch.Event) {
+	if isWatchList(*opts) {
+		return
+	}
 	switch event.Type {
 	case watch.Added, watch.Modified, watch.Deleted, watch.Bookmark:
 		if metaObject, ok := event.Object.(resourceVersionGetter); ok {
