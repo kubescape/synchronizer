@@ -78,6 +78,8 @@ type Client struct {
 	kind              *domain.Kind
 	callbacks         domain.Callbacks
 	res               schema.GroupVersionResource
+	// watchListReplayTimeout overrides defaultReplayTimeout, for tests
+	watchListReplayTimeout time.Duration
 	// ShadowObjects is read and written by the watch goroutine (processEvents) and by the
 	// message worker (DeleteObject, patchObject, reconciliation) at the same time; every
 	// access goes through shadowMu.
@@ -270,12 +272,31 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 		}
 		logger.L().Info("starting watch", helpers.String("resource", c.res.Resource))
 		watchList := isWatchList(watchOpts)
+		// fires if the replay does not end in time; nil once it has ended
+		var replayDeadline <-chan time.Time
 		if watchList {
 			replay.start()
+			timer := time.NewTimer(c.replayTimeout())
+			defer timer.Stop()
+			replayDeadline = timer.C
 		}
 		delivered := false
 		for {
-			event, chanActive := <-watcher.ResultChan()
+			var event watch.Event
+			var chanActive bool
+			select {
+			case event, chanActive = <-watcher.ResultChan():
+			case <-replayDeadline:
+				// a storage that accepts sendInitialEvents but ignores it serves a plain
+				// watch: no replay, no bookmark. List, then watch from where the list
+				// ended, as before watch lists.
+				watcher.Stop()
+				watchOpts = metav1.ListOptions{}
+				listFirst = true
+				b.Reset()
+				return fmt.Errorf("watch list sent no %s bookmark within %s, falling back to list and watch",
+					metav1.InitialEventsAnnotationKey, c.replayTimeout())
+			}
 			resumeFrom(&watchOpts, event)
 			if eventQueue.Closed() {
 				watcher.Stop()
@@ -303,6 +324,9 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 			}
 			for _, e := range replay.observe(event) {
 				eventQueue.Enqueue(e)
+			}
+			if !replay.replaying {
+				replayDeadline = nil
 			}
 		}
 	}, b, func(err error, d time.Duration) {

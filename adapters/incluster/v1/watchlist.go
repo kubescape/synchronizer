@@ -1,6 +1,8 @@
 package incluster
 
 import (
+	"time"
+
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -23,6 +25,20 @@ func storageWatchOptions() metav1.ListOptions {
 		ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan,
 		AllowWatchBookmarks:  true,
 	}
+}
+
+// defaultReplayTimeout is how long a watch list may take to send the bookmark that ends
+// its replay. Storage lists before it serves the watch, so the replay is ready when the
+// watch starts and only has to be streamed.
+const defaultReplayTimeout = time.Minute
+
+// replayTimeout is how long a watch list may take to end its replay before the client
+// assumes the server ignored sendInitialEvents and falls back to list and watch.
+func (c *Client) replayTimeout() time.Duration {
+	if c.watchListReplayTimeout > 0 {
+		return c.watchListReplayTimeout
+	}
+	return defaultReplayTimeout
 }
 
 // isWatchList reports whether opts asks for a watch list.
