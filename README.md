@@ -85,6 +85,53 @@ backend-to-cluster commands. Cancellation prevents a pending send attempt; it
 cannot retract a request already enqueued to the message broker or guarantee that
 downstream reconciliation completes.
 
+## Spreading the periodic reconciliation
+
+A periodic run (`taskIntervalSeconds` or `cronSchedule`) requests reconciliation
+for every connected cluster at the same moment, and the clusters then answer
+together. To spread a run over a window, set
+`backend.reconciliationTaskConfig.spreadSeconds`:
+
+```json
+{
+  "backend": {
+    "reconciliationTaskConfig": {
+      "cronSchedule": "0 3 * * *",
+      "intervalFromConnectionSeconds": 600,
+      "sendBatch": true,
+      "spreadSeconds": 1800
+    }
+  }
+}
+```
+
+Each cluster's request is sent at a fixed offset after the start of the run,
+between zero and `spreadSeconds`, in whole seconds. The offset is a hash of the
+account and cluster names, so a cluster keeps the same offset in every run and
+on every server replica, and the time between two of its runs does not change.
+With `sendBatch`, clusters that share an offset go out in one batch message, so
+a run sends several small batches instead of one. Omitting the option, or
+setting it to zero or a negative value, sends all requests at the start of the
+run, as before. So does a value too large to represent as a duration, which is
+ignored with a warning.
+
+Which clusters a run covers is decided at its start, by
+`intervalFromConnectionSeconds`. A cluster whose connection closes or is
+replaced before its offset is skipped for that run. The offsets are kept in
+memory: a server that stops during a run does not send the remaining requests.
+Its clusters reconnect, and get a request from `reconcileAfterConnectSeconds`
+when that option is set. A run sends nothing more once the server's main
+context is cancelled, which happens at the end of its shutdown, after the HTTP
+drain (at most 30 seconds); a request that comes due during the drain is still
+sent, as a periodic run that fires then would be.
+
+Only one spread run is pending at a time. A run that is due while the previous
+one is still sending is skipped with a warning, so runs never stack up. Keep
+`spreadSeconds` shorter than the interval between runs; a longer value skips
+runs.
+
+The request after connecting is never spread.
+
 ## Client reconnect
 
 The in-cluster client uses one WebSocket connection for both directions. When a
