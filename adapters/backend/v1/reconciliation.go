@@ -133,7 +133,12 @@ func reconciliationSpread(spreadSeconds int) time.Duration {
 func (a *Adapter) runReconciliationTask(mainCtx context.Context, cfg *config.ReconciliationTaskConfig) {
 	spread := reconciliationSpread(cfg.SpreadSeconds)
 	if spread == 0 {
-		a.sendReconciliationRequests(mainCtx, cfg, a.reconciliationTargets(cfg, spread))
+		// As before spreading existed: pick and send under one lock, so a
+		// reconnect cannot replace a picked connection before it is sent to.
+		a.connMapMutex.Lock()
+		requests := a.queueReconciliationRequestsLocked(mainCtx, cfg, a.reconciliationTargetsLocked(cfg, spread))
+		a.connMapMutex.Unlock()
+		a.publishReconciliationBatch(mainCtx, requests)
 		return
 	}
 	if !a.spreadRunActive.CompareAndSwap(false, true) {
@@ -175,6 +180,11 @@ func (a *Adapter) runReconciliationTask(mainCtx context.Context, cfg *config.Rec
 func (a *Adapter) reconciliationTargets(cfg *config.ReconciliationTaskConfig, spread time.Duration) []reconciliationTarget {
 	a.connMapMutex.RLock()
 	defer a.connMapMutex.RUnlock()
+	return a.reconciliationTargetsLocked(cfg, spread)
+}
+
+// reconciliationTargetsLocked is reconciliationTargets with connMapMutex held.
+func (a *Adapter) reconciliationTargetsLocked(cfg *config.ReconciliationTaskConfig, spread time.Duration) []reconciliationTarget {
 	logger.L().Info("running reconciliation task for connected clients", helpers.Int("clients", a.clientsMap.Len()))
 	targets := make([]reconciliationTarget, 0, len(a.connectionMap))
 	for _, clientId := range a.connectionMap {
@@ -202,15 +212,22 @@ func (a *Adapter) reconciliationTargets(cfg *config.ReconciliationTaskConfig, sp
 // is reconciled through its new connection. Nothing is sent once mainCtx is
 // cancelled, including while this waited for the connection lock.
 func (a *Adapter) sendReconciliationRequests(mainCtx context.Context, cfg *config.ReconciliationTaskConfig, targets []reconciliationTarget) {
-	var requests []messaging.ReconciliationRequestMessage
-
 	// As for the request after connecting, the ownership check and the enqueue
 	// of a single-client message stay under the same lock.
 	a.connMapMutex.Lock()
+	requests := a.queueReconciliationRequestsLocked(mainCtx, cfg, targets)
+	a.connMapMutex.Unlock()
+	a.publishReconciliationBatch(mainCtx, requests)
+}
+
+// queueReconciliationRequestsLocked sends the single-client requests of the
+// targets whose connection is still the picked one, or, with sendBatch, returns
+// their requests for one batch message. connMapMutex must be held.
+func (a *Adapter) queueReconciliationRequestsLocked(mainCtx context.Context, cfg *config.ReconciliationTaskConfig, targets []reconciliationTarget) []messaging.ReconciliationRequestMessage {
+	var requests []messaging.ReconciliationRequestMessage
 	for _, target := range targets {
 		if mainCtx.Err() != nil {
-			a.connMapMutex.Unlock()
-			return
+			return nil
 		}
 		connId := target.id.String()
 		current, ok := a.connectionMap[connId]
@@ -236,9 +253,12 @@ func (a *Adapter) sendReconciliationRequests(mainCtx context.Context, cfg *confi
 			logger.L().Info("sent reconciliation request message", helpers.Interface("clientId", target.id))
 		}
 	}
-	a.connMapMutex.Unlock()
+	return requests
+}
 
-	// an empty batch is not sent, nor one whose run was cancelled
+// publishReconciliationBatch publishes requests as one batch message. An empty
+// batch is not sent, nor one whose run was cancelled.
+func (a *Adapter) publishReconciliationBatch(mainCtx context.Context, requests []messaging.ReconciliationRequestMessage) {
 	if len(requests) == 0 || mainCtx.Err() != nil {
 		return
 	}
@@ -248,9 +268,6 @@ func (a *Adapter) sendReconciliationRequests(mainCtx context.Context, cfg *confi
 	})
 	if err != nil {
 		logger.L().Error("marshal reconciliation batch message", helpers.Error(err))
-		return
-	}
-	if mainCtx.Err() != nil {
 		return
 	}
 	if err := a.producer.ProduceMessageWithoutIdentifier(mainCtx, messaging.MsgPropEventValueReconciliationRequestMessageBatch, msg); err != nil {
