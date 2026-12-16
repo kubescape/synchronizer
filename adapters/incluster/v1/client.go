@@ -55,6 +55,10 @@ var (
 		"spdx.softwarecomposition.kubescape.io/v1beta1/sbomsyfts":         sbomFieldsToRemove,
 		"spdx.softwarecomposition.kubescape.io/v1beta1/sbomsyftfiltereds": sbomFieldsToRemove,
 	}
+	// backendOwnedMetadata lists kinds the backend compiles, so its annotation and label values replace the cluster's.
+	backendOwnedMetadata = map[string]bool{
+		"kubescape.io/v1alpha1/sandboxpolicies": true,
+	}
 )
 
 var emptyPatch = regexp.MustCompile(`\{"metadata":\{"resourceVersion":"(\d+)"\}\}`)
@@ -546,6 +550,8 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 	_, err = c.dynamicClient.Resource(c.res).Namespace(id.Namespace).Create(context.Background(), &obj, metav1.CreateOptions{})
 	switch {
 	case k8sErrors.IsAlreadyExists(err), k8sErrors.IsForbidden(err):
+		// keep the payload's metadata so each retry merges it into a fresh read
+		incoming := runtime.DeepCopyJSONValue(obj.Object["metadata"]).(map[string]any)
 		retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			// retrieve the latest version before attempting update
 			// RetryOnConflict uses exponential backoff to avoid exhausting the apiserver
@@ -554,7 +560,7 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 				return getErr
 			}
 			// update the metadata
-			mergeMetadata(result.Object["metadata"].(map[string]any), obj.Object["metadata"].(map[string]any))
+			mergeMetadata(result.Object["metadata"].(map[string]any), runtime.DeepCopyJSONValue(incoming).(map[string]any), backendOwnedMetadata[c.kind.String()])
 			if err := unstructured.SetNestedField(obj.Object, result.Object["metadata"], "metadata"); err != nil {
 				return fmt.Errorf("set nested field: %w", err)
 			}
@@ -573,14 +579,14 @@ func (c *Client) PutObject(ctx context.Context, id domain.KindName, checksum str
 	return nil
 }
 
-func mergeMetadata(existing, new map[string]any) {
+func mergeMetadata(existing, new map[string]any, overwrite bool) {
 	// merge annotations and labels
 	for _, field := range []string{"annotations", "labels"} {
 		if existingValues, ok := existing[field].(map[string]any); ok {
 			if newValues, ok := new[field].(map[string]any); ok {
 				for k, v := range newValues {
-					// don't override existing values
-					if _, ok := existingValues[k]; ok {
+					// keep existing values unless the sender owns them
+					if _, ok := existingValues[k]; ok && !overwrite {
 						continue
 					}
 					existingValues[k] = v
