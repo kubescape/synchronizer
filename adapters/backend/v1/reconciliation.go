@@ -104,6 +104,25 @@ func reconciliationSpreadOffset(account, cluster string, spread time.Duration) t
 	return time.Duration(h.Sum64()%seconds) * time.Second
 }
 
+// maxReconciliationSpreadSeconds is the largest spreadSeconds that converts to a
+// time.Duration without overflowing.
+const maxReconciliationSpreadSeconds = int64((1<<63 - 1) / time.Second)
+
+// reconciliationSpread converts spreadSeconds to the spread window. Zero or
+// negative sends all requests at once; so does a value too large to represent,
+// which is ignored with a warning rather than overflowing to a negative window.
+func reconciliationSpread(spreadSeconds int) time.Duration {
+	if spreadSeconds <= 0 {
+		return 0
+	}
+	if int64(spreadSeconds) > maxReconciliationSpreadSeconds {
+		logger.L().Warning("spreadSeconds is too large; the periodic reconciliation is not spread",
+			helpers.Int("spreadSeconds", spreadSeconds))
+		return 0
+	}
+	return time.Duration(spreadSeconds) * time.Second
+}
+
 // runReconciliationTask is one run of the periodic reconciliation task. It picks
 // the connections to reconcile and sends their requests: all at once, or, when
 // spreadSeconds is set, each at its own offset within that window. Spreading
@@ -112,7 +131,7 @@ func reconciliationSpreadOffset(account, cluster string, spread time.Duration) t
 // delay them itself: this server reads its topic with a Pulsar reader, and the
 // broker ignores a message's delivery delay for readers.
 func (a *Adapter) runReconciliationTask(mainCtx context.Context, cfg *config.ReconciliationTaskConfig) {
-	spread := time.Duration(max(cfg.SpreadSeconds, 0)) * time.Second
+	spread := reconciliationSpread(cfg.SpreadSeconds)
 	targets := a.reconciliationTargets(cfg, spread)
 	if spread == 0 {
 		a.sendReconciliationRequests(mainCtx, cfg, targets)

@@ -112,7 +112,8 @@ on every server replica, and the time between two of its runs does not change.
 With `sendBatch`, clusters that share an offset go out in one batch message, so
 a run sends several small batches instead of one. Omitting the option, or
 setting it to zero or a negative value, sends all requests at the start of the
-run, as before.
+run, as before. So does a value too large to represent as a duration, which is
+ignored with a warning.
 
 Which clusters a run covers is decided at its start, by
 `intervalFromConnectionSeconds`. A cluster whose connection closes or is

@@ -297,6 +297,28 @@ func TestReconciliationAfterConnectIsNotSpread(t *testing.T) {
 	})
 }
 
+func TestReconciliationSpread(t *testing.T) {
+	tests := []struct {
+		name          string
+		spreadSeconds int
+		want          time.Duration
+	}{
+		{name: "zero", spreadSeconds: 0, want: 0},
+		{name: "negative", spreadSeconds: -1, want: 0},
+		{name: "thirty minutes", spreadSeconds: 1800, want: 30 * time.Minute},
+		{name: "largest representable", spreadSeconds: int(maxReconciliationSpreadSeconds), want: time.Duration(maxReconciliationSpreadSeconds) * time.Second},
+		{name: "too large is not spread", spreadSeconds: int(maxReconciliationSpreadSeconds) + 1, want: 0},
+		{name: "overflowing value is not spread", spreadSeconds: 10_000_000_000, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := reconciliationSpread(tt.spreadSeconds)
+			assert.Equal(t, tt.want, got)
+			assert.GreaterOrEqual(t, got, time.Duration(0))
+		})
+	}
+}
+
 func TestReconciliationSpreadConfig(t *testing.T) {
 	tests := []struct {
 		name string
