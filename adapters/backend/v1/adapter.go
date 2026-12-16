@@ -360,13 +360,15 @@ func (a *Adapter) startReconciliationPeriodicTask(mainCtx context.Context, cfg *
 			} else {
 				logger.L().Info("starting reconciliation periodic task with cron schedule",
 					helpers.String("CronSchedule", cfg.CronSchedule),
-					helpers.Int("IntervalFromConnectionSeconds", cfg.IntervalFromConnectionSeconds))
+					helpers.Int("IntervalFromConnectionSeconds", cfg.IntervalFromConnectionSeconds),
+					helpers.Int("SpreadSeconds", cfg.SpreadSeconds))
 			}
 		}
 		if ticker == nil {
 			logger.L().Info("starting reconciliation periodic task with interval",
 				helpers.Int("TaskIntervalSeconds", cfg.TaskIntervalSeconds),
-				helpers.Int("IntervalFromConnectionSeconds", cfg.IntervalFromConnectionSeconds))
+				helpers.Int("IntervalFromConnectionSeconds", cfg.IntervalFromConnectionSeconds),
+				helpers.Int("SpreadSeconds", cfg.SpreadSeconds))
 			ticker = utils.NewStdTicker(time.Duration(cfg.TaskIntervalSeconds) * time.Second)
 		}
 		for {
