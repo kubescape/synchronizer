@@ -39,6 +39,51 @@ func TestStorageWatch_FallsBackWhenNoReplayArrives(t *testing.T) {
 	assert.Equal(t, 2, s.watchCount(), "no further fallback once watching plainly")
 }
 
+// TestStorageWatch_FallsBackWhenShortWatchesSendNoReplay: the same storage behind a proxy
+// that closes every watch before the replay deadline. Each restarted watch must not get a
+// fresh deadline: the client would never list, and the objects storage held at startup
+// would never be verified. The time the watches stayed open counts against one deadline.
+func TestStorageWatch_FallsBackWhenShortWatchesSendNoReplay(t *testing.T) {
+	s := newFakeStorage(t, cp("cp-a", "3"))
+	s.ignoreInitialEvents = true
+	s.closeAfter = 100 * time.Millisecond
+	log := startCPClient(t, s, func(c *Client) { c.watchListReplayTimeout = 250 * time.Millisecond })
+	// 250ms of open watches is used up by the third 100ms watch, so by the fifth the
+	// client has listed and watches plainly
+	waitWatches(t, s, 5)
+	assert.Equal(t, []string{"verify cp-a"}, waitSent(log, 1), "the list verifies existing objects")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var watchLists int
+	for _, o := range s.opts {
+		if o.SendInitialEvents == nil {
+			break
+		}
+		watchLists++
+	}
+	t.Logf("watch lists before the fallback: %d of %d watches", watchLists, len(s.opts))
+	assert.Less(t, watchLists, len(s.opts), "falls back to a plain watch")
+}
+
+// TestStorageWatch_FailedWatchRequestsDoNotUseTheReplayDeadline: watch requests that fail,
+// e.g. while storage restarts, open no watch and so cannot be waiting for a replay. They
+// must not use up the deadline, or the client would give up on watch lists for good after
+// any outage longer than it.
+func TestStorageWatch_FailedWatchRequestsDoNotUseTheReplayDeadline(t *testing.T) {
+	s := newFakeStorage(t, cp("cp-a", "1"))
+	s.failFirst = 3 // with the backoff between them, longer than the deadline
+	s.failErr = k8sErrors.NewServiceUnavailable("storage is restarting")
+	log := startCPClient(t, s, func(c *Client) { c.watchListReplayTimeout = 250 * time.Millisecond })
+	waitWatches(t, s, 4)
+	assert.Equal(t, []string{"verify cp-a"}, waitSent(log, 1), "the replay verifies existing objects")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Len(t, s.opts, 4, "the watch list that replayed stays open")
+	for i, o := range s.opts {
+		assert.NotNil(t, o.SendInitialEvents, "watch %d is a watch list", i+1)
+	}
+}
+
 // TestStorageWatch_ReplayDeadlineStopsAtTheBookmark: the deadline only covers the replay;
 // a watch list that ended its replay stays open past it.
 func TestStorageWatch_ReplayDeadlineStopsAtTheBookmark(t *testing.T) {

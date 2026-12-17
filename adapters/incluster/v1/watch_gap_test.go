@@ -32,11 +32,16 @@ import (
 //
 // refuse makes it reject sendInitialEvents with that error, and ignoreInitialEvents makes
 // it accept the option and serve a plain watch, as storage did before storage#321.
+// closeAfter, if set, ends every watch that long after it opened, as a proxy with a
+// short idle timeout does. The first failFirst watch requests fail with failErr.
 type fakeStorage struct {
 	t                   *testing.T
 	cs                  *storagefake.Clientset
 	refuse              error
 	ignoreInitialEvents bool
+	closeAfter          time.Duration
+	failFirst           int
+	failErr             error
 	beforeWatch         func(n int)
 
 	mu      sync.Mutex
@@ -61,6 +66,9 @@ func (s *fakeStorage) watch(action k8stesting.Action) (bool, watch.Interface, er
 	if s.beforeWatch != nil {
 		s.beforeWatch(n)
 	}
+	if n <= s.failFirst {
+		return true, nil, s.failErr
+	}
 	if s.refuse != nil && opts.SendInitialEvents != nil {
 		return true, nil, s.refuse
 	}
@@ -76,6 +84,15 @@ func (s *fakeStorage) watch(action k8stesting.Action) (bool, watch.Interface, er
 	s.mu.Lock()
 	s.open = append(s.open, w)
 	s.mu.Unlock()
+	if s.closeAfter > 0 {
+		time.AfterFunc(s.closeAfter, func() {
+			s.mu.Lock() // not while notify sends to it
+			defer s.mu.Unlock()
+			if !w.IsStopped() {
+				w.Stop()
+			}
+		})
+	}
 	return true, w, nil
 }
 

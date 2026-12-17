@@ -241,6 +241,17 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 	b := utils.NewBackOff(true)
 	replay := newReplayTracker()
 	listFirst := false
+	// how much longer watch lists may stay open without ending their replay. It is shared
+	// by the watches that restart before a replay ends, so a server that closes each
+	// one early cannot keep the client waiting for a replay forever. Only time with a
+	// watch open counts: a watch request that fails, e.g. while storage restarts, does
+	// not use it up. The budget is refilled when a replay ends.
+	replayBudget := c.replayTimeout()
+	fallBack := func() {
+		watchOpts = metav1.ListOptions{}
+		listFirst = true
+		b.Reset()
+	}
 	if err := backoff.RetryNotify(func() error {
 		if listFirst {
 			// for our storage, we need to list all resources and get them one by one
@@ -253,6 +264,11 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 			watchOpts.ResourceVersion = rv
 			listFirst = false
 		}
+		if isWatchList(watchOpts) && replayBudget <= 0 {
+			fallBack()
+			return fmt.Errorf("watch lists sent no %s bookmark within %s, falling back to list and watch",
+				metav1.InitialEventsAnnotationKey, c.replayTimeout())
+		}
 		watcher, err := c.chooseWatcher(watchOpts)
 		if err != nil {
 			if k8sErrors.ReasonForError(err) == metav1.StatusReasonNotFound {
@@ -262,9 +278,7 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 			if isWatchList(watchOpts) && watchListRefused(err) {
 				// a storage that cannot replay its objects on a watch: list them, then
 				// watch from where the list ended, as before watch lists
-				watchOpts = metav1.ListOptions{}
-				listFirst = true
-				b.Reset()
+				fallBack()
 				return fmt.Errorf("watch list refused, falling back to list and watch: %w", err)
 			}
 			dropGoneVersion(&watchOpts, err)
@@ -276,9 +290,16 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 		var replayDeadline <-chan time.Time
 		if watchList {
 			replay.start()
-			timer := time.NewTimer(c.replayTimeout())
+			timer := time.NewTimer(replayBudget)
 			defer timer.Stop()
 			replayDeadline = timer.C
+			opened := time.Now()
+			defer func() {
+				if replayDeadline != nil {
+					// the watch ended before its replay did
+					replayBudget -= time.Since(opened)
+				}
+			}()
 		}
 		delivered := false
 		for {
@@ -291,10 +312,8 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 				// watch: no replay, no bookmark. List, then watch from where the list
 				// ended, as before watch lists.
 				watcher.Stop()
-				watchOpts = metav1.ListOptions{}
-				listFirst = true
-				b.Reset()
-				return fmt.Errorf("watch list sent no %s bookmark within %s, falling back to list and watch",
+				fallBack()
+				return fmt.Errorf("watch lists sent no %s bookmark within %s, falling back to list and watch",
 					metav1.InitialEventsAnnotationKey, c.replayTimeout())
 			}
 			resumeFrom(&watchOpts, event)
@@ -325,8 +344,9 @@ func (c *Client) watchRetry(ctx context.Context, watchOpts metav1.ListOptions, e
 			for _, e := range replay.observe(event) {
 				eventQueue.Enqueue(e)
 			}
-			if !replay.replaying {
+			if replayDeadline != nil && !replay.replaying {
 				replayDeadline = nil
+				replayBudget = c.replayTimeout()
 			}
 		}
 	}, b, func(err error, d time.Duration) {
