@@ -461,11 +461,8 @@ func (s *Synchronizer) listenForSyncEvents(ctx context.Context) error {
 				return
 			}
 		}
-		// handle message
-		switch *generic.Event {
-		case domain.EventBatch:
-			var msg domain.Batch
-			err = json.Unmarshal(data, &msg)
+		decode := func(msg any) bool {
+			err := json.Unmarshal(data, msg)
 			if err != nil {
 				telemetry.Default().Drop(ctx, "invalid_message")
 				logger.L().Ctx(ctx).Error("cannot unmarshal message", helpers.Error(err),
@@ -474,29 +471,32 @@ func (s *Synchronizer) listenForSyncEvents(ctx context.Context) error {
 					helpers.Interface("event", generic.Event.Value()),
 					helpers.String("kind", generic.Kind.String()),
 					helpers.String("msgid", generic.MsgId))
+			}
+			return err == nil
+		}
+		logHandlingError := func(err error, id ...helpers.IDetails) {
+			details := append([]helpers.IDetails{helpers.Error(err),
+				helpers.String("account", clientId.Account),
+				helpers.String("cluster", clientId.Cluster),
+				helpers.Interface("event", generic.Event.Value())}, id...)
+			logger.L().Ctx(ctx).Error("error handling message", append(details, helpers.String("msgid", generic.MsgId))...)
+		}
+		// handle message
+		switch *generic.Event {
+		case domain.EventBatch:
+			var msg domain.Batch
+			if !decode(&msg) {
 				return
 			}
 
 			err := s.handleSyncBatch(ctx, *msg.Kind, domain.BatchType(msg.BatchType), *msg.Items)
 			if err != nil {
-				logger.L().Ctx(ctx).Error("error handling message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", msg.Event.Value()),
-					helpers.String("msgid", msg.MsgId))
+				logHandlingError(err)
 				return
 			}
 		case domain.EventGetObject:
 			var msg domain.GetObject
-			err = json.Unmarshal(data, &msg)
-			if err != nil {
-				telemetry.Default().Drop(ctx, "invalid_message")
-				logger.L().Ctx(ctx).Error("cannot unmarshal message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", generic.Event.Value()),
-					helpers.String("kind", generic.Kind.String()),
-					helpers.String("msgid", generic.MsgId))
+			if !decode(&msg) {
 				return
 			}
 			id := domain.KindName{
@@ -507,25 +507,12 @@ func (s *Synchronizer) listenForSyncEvents(ctx context.Context) error {
 			}
 			err := s.handleSyncGetObject(ctx, id, unsafe.Slice(unsafe.StringData(msg.BaseObject), len(msg.BaseObject)))
 			if err != nil {
-				logger.L().Ctx(ctx).Error("error handling message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", msg.Event.Value()),
-					helpers.String("id", id.String()),
-					helpers.String("msgid", msg.MsgId))
+				logHandlingError(err, helpers.String("id", id.String()))
 				return
 			}
 		case domain.EventNewChecksum:
 			var msg domain.NewChecksum
-			err = json.Unmarshal(data, &msg)
-			if err != nil {
-				telemetry.Default().Drop(ctx, "invalid_message")
-				logger.L().Ctx(ctx).Error("cannot unmarshal message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", generic.Event.Value()),
-					helpers.String("kind", generic.Kind.String()),
-					helpers.String("msgid", generic.MsgId))
+			if !decode(&msg) {
 				return
 			}
 			id := domain.KindName{
@@ -536,25 +523,12 @@ func (s *Synchronizer) listenForSyncEvents(ctx context.Context) error {
 			}
 			err := s.handleSyncNewChecksum(ctx, id, msg.Checksum)
 			if err != nil {
-				logger.L().Ctx(ctx).Error("error handling message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", msg.Event.Value()),
-					helpers.String("id", id.String()),
-					helpers.String("msgid", msg.MsgId))
+				logHandlingError(err, helpers.String("id", id.String()))
 				return
 			}
 		case domain.EventObjectDeleted:
 			var msg domain.ObjectDeleted
-			err = json.Unmarshal(data, &msg)
-			if err != nil {
-				telemetry.Default().Drop(ctx, "invalid_message")
-				logger.L().Ctx(ctx).Error("cannot unmarshal message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", generic.Event.Value()),
-					helpers.String("kind", generic.Kind.String()),
-					helpers.String("msgid", generic.MsgId))
+			if !decode(&msg) {
 				return
 			}
 			id := domain.KindName{
@@ -565,25 +539,12 @@ func (s *Synchronizer) listenForSyncEvents(ctx context.Context) error {
 			}
 			err := s.handleSyncObjectDeleted(ctx, id)
 			if err != nil {
-				logger.L().Ctx(ctx).Error("error handling message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", msg.Event.Value()),
-					helpers.String("id", id.String()),
-					helpers.String("msgid", msg.MsgId))
+				logHandlingError(err, helpers.String("id", id.String()))
 				return
 			}
 		case domain.EventPatchObject:
 			var msg domain.PatchObject
-			err = json.Unmarshal(data, &msg)
-			if err != nil {
-				telemetry.Default().Drop(ctx, "invalid_message")
-				logger.L().Ctx(ctx).Error("cannot unmarshal message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", generic.Event.Value()),
-					helpers.String("kind", generic.Kind.String()),
-					helpers.String("msgid", generic.MsgId))
+			if !decode(&msg) {
 				return
 			}
 			id := domain.KindName{
@@ -594,25 +555,12 @@ func (s *Synchronizer) listenForSyncEvents(ctx context.Context) error {
 			}
 			err := s.handleSyncPatchObject(ctx, id, msg.Checksum, []byte(msg.Patch))
 			if err != nil {
-				logger.L().Ctx(ctx).Error("error handling message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", msg.Event.Value()),
-					helpers.String("id", id.String()),
-					helpers.String("msgid", msg.MsgId))
+				logHandlingError(err, helpers.String("id", id.String()))
 				return
 			}
 		case domain.EventPutObject:
 			var msg domain.PutObject
-			err = json.Unmarshal(data, &msg)
-			if err != nil {
-				telemetry.Default().Drop(ctx, "invalid_message")
-				logger.L().Ctx(ctx).Error("cannot unmarshal message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", generic.Event.Value()),
-					helpers.String("kind", generic.Kind.String()),
-					helpers.String("msgid", generic.MsgId))
+			if !decode(&msg) {
 				return
 			}
 			id := domain.KindName{
@@ -623,12 +571,7 @@ func (s *Synchronizer) listenForSyncEvents(ctx context.Context) error {
 			}
 			err := s.handleSyncPutObject(ctx, id, msg.Checksum, unsafe.Slice(unsafe.StringData(msg.Object), len(msg.Object)))
 			if err != nil {
-				logger.L().Ctx(ctx).Error("error handling message", helpers.Error(err),
-					helpers.String("account", clientId.Account),
-					helpers.String("cluster", clientId.Cluster),
-					helpers.Interface("event", msg.Event.Value()),
-					helpers.String("id", id.String()),
-					helpers.String("msgid", msg.MsgId))
+				logHandlingError(err, helpers.String("id", id.String()))
 				return
 			}
 		default:
