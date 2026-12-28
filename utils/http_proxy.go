@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -139,6 +140,23 @@ func init() {
 	proxy.RegisterDialerType("https", newHTTPProxy)
 }
 
+// parseProxyURL parses the value of a proxy environment variable. Like net/http,
+// it accepts a value without a scheme ("proxy.example.com:3128") as an HTTP proxy,
+// and it uses port 80 for an HTTP proxy without a port.
+func parseProxyURL(value string) (*url.URL, error) {
+	if !strings.Contains(value, "://") {
+		value = "http://" + value
+	}
+	uri, err := url.Parse(value)
+	if err != nil {
+		return nil, err
+	}
+	if uri.Scheme == "http" && uri.Port() == "" {
+		uri.Host = net.JoinHostPort(uri.Hostname(), "80")
+	}
+	return uri, nil
+}
+
 // GetDialer returns a net.DialContext function that uses a proxy if necessary.
 // HTTP_PROXY and HTTPS_PROXY are used to determine the proxy to use.
 // NO_PROXY is currently ignored.
@@ -148,7 +166,7 @@ func GetDialer() func(context.Context, string, string) (net.Conn, error) {
 	envVars := []string{"HTTP_PROXY", "HTTPS_PROXY"}
 	for _, envVar := range envVars {
 		if httpProxy := os.Getenv(envVar); httpProxy != "" {
-			uri, err := url.Parse(httpProxy)
+			uri, err := parseProxyURL(httpProxy)
 			if err != nil {
 				logger.L().Fatal("failed to parse proxy URI", helpers.Error(err))
 			}
