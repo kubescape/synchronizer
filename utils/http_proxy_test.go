@@ -140,3 +140,34 @@ func TestProxyConnectionOutlivesDialContext(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ok", string(body))
 }
+
+func TestParseProxyURL(t *testing.T) {
+	tests := []struct {
+		value string
+		want  string
+	}{
+		{"http://proxy.example.com:3128", "http://proxy.example.com:3128"},
+		{"http://proxy.example.com", "http://proxy.example.com:80"},
+		{"http://user:pass@proxy.example.com", "http://user:pass@proxy.example.com:80"},
+		{"http://[2001:db8::1]", "http://[2001:db8::1]:80"},
+		{"proxy.example.com:3128", "http://proxy.example.com:3128"},
+		{"proxy.example.com", "http://proxy.example.com:80"},
+		{"10.0.0.1:3128", "http://10.0.0.1:3128"},
+		{"https://proxy.example.com:3128", "https://proxy.example.com:3128"},
+		{"socks5://proxy.example.com:1080", "socks5://proxy.example.com:1080"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			got, err := parseProxyURL(tt.value)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got.String())
+		})
+	}
+}
+
+func TestParseProxyURLInvalid(t *testing.T) {
+	for _, value := range []string{"http://proxy.example.com:port", "proxy.example.com:port"} {
+		_, err := parseProxyURL(value)
+		require.Error(t, err, value)
+	}
+}
