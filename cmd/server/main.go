@@ -7,11 +7,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/gobwas/ws"
 	"github.com/kubescape/synchronizer/utils"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -23,7 +21,6 @@ import (
 	"github.com/kubescape/synchronizer/adapters/backend/v1"
 	"github.com/kubescape/synchronizer/cmd/server/authentication"
 	"github.com/kubescape/synchronizer/telemetry"
-	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/kubescape/synchronizer/config"
 	"github.com/kubescape/synchronizer/core"
@@ -141,8 +138,10 @@ func run() error {
 	srv := &http.Server{
 		Addr:              addr,
 		ReadHeaderTimeout: readHeaderTimeout,
-		Handler: authentication.AuthenticationServerMiddleware(cfg.Backend.AuthenticationServer,
-			synchronizationHandler(adapter, core.WithMaxMessageBytes(int64(cfg.Backend.WebSocketMaxMessageBytes())))),
+		Handler: authentication.AuthenticationServerMiddleware(cfg.Backend.AuthenticationServer, &core.ServerHandler{
+			NewAdapters: core.SharedAdapters(adapter),
+			Options:     []core.Option{core.WithMaxMessageBytes(int64(cfg.Backend.WebSocketMaxMessageBytes()))},
+		}),
 	}
 
 	// Shut down on SIGTERM/SIGINT so the deferred cleanup runs, in particular closing
@@ -168,50 +167,4 @@ func run() error {
 
 	<-shutdownDone
 	return nil
-}
-
-// Keep the upgrade handler alive for the connection lifetime: its context owns
-// the synchronizer's writer and must not be cancelled immediately after upgrade.
-func synchronizationHandler(adapter adapters.Adapter, opts ...core.Option) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-		controlCtx, finish := telemetry.Default().Control(ctx, "connect")
-		conn, _, _, err := ws.UpgradeHTTP(r, w)
-		finish(err)
-		// Keep the propagated context, but do not retain a connection-lifetime span.
-		r = r.WithContext(controlCtx)
-		if err != nil {
-			logger.L().Error("unable to upgrade connection", helpers.Error(err))
-			return
-		}
-
-		defer conn.Close()
-		// The adapter ends this connection when a newer one from the same client takes
-		// over, through the closer rather than the connection itself.
-		var closeOnce sync.Once
-		connCtx := utils.ContextWithConnectionCloser(r.Context(), func() { closeOnce.Do(func() { _ = conn.Close() }) })
-		id := utils.ClientIdentifierFromContext(connCtx)
-		synchronizer, err := core.NewSynchronizerServer(connCtx, []adapters.Adapter{adapter}, conn, opts...)
-		if err != nil {
-			logger.L().Error("error during creating synchronizer server instance",
-				helpers.String("account", id.Account),
-				helpers.String("cluster", id.Cluster),
-				helpers.String("connectionId", id.ConnectionId),
-				helpers.Error(err))
-			return
-		}
-		err = synchronizer.Start(connCtx)
-		if err != nil {
-			logger.L().Error("error during sync, closing listener",
-				helpers.String("account", id.Account),
-				helpers.String("cluster", id.Cluster),
-				helpers.String("connectionId", id.ConnectionId),
-				helpers.Error(err))
-			err := synchronizer.Stop(connCtx)
-			if err != nil {
-				logger.L().Error("error during sync stop", helpers.Error(err))
-			}
-			return
-		}
-	})
 }
